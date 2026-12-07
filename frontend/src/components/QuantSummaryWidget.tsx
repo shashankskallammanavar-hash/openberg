@@ -140,17 +140,27 @@ export default function QuantSummaryWidget({
 
       {/* MODE 2: Causal Expanding Walk-Forward Forecasts (t-1 -> t vs Naive) */}
       <div className="rounded border border-emerald-500/30 bg-[#0E1522] p-2.5">
-        <div className="mb-1.5 flex items-center justify-between">
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
           <span className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
             <Award className="h-3.5 w-3.5" />
             CAUSAL FORECAST VS NAIVE (STRICT t-1 EXPANDING)
           </span>
-          <button
-            onClick={onOpenQuantLab}
-            className="flex items-center gap-0.5 text-[10px] text-sky-400 hover:text-sky-300"
-          >
-            FULL QUANT LAB <ArrowUpRight className="h-3 w-3" />
-          </button>
+          <div className="flex items-center gap-2">
+            {bundle.models.hlz_audit && (
+              <span
+                title="Harvey, Liu & Zhu (2016) multiple-testing registry: |t| >= 3.0 hurdle"
+                className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[9px] text-amber-300 tabular-nums"
+              >
+                HLZ Trials: {bundle.models.hlz_audit.trial_count} ({bundle.models.hlz_audit.trials_clearing_3} ≥3t)
+              </span>
+            )}
+            <button
+              onClick={onOpenQuantLab}
+              className="flex items-center gap-0.5 text-[10px] text-sky-400 hover:text-sky-300"
+            >
+              FULL QUANT LAB <ArrowUpRight className="h-3 w-3" />
+            </button>
+          </div>
         </div>
         <table className="w-full text-left text-[10px] tabular-nums">
           <thead>
@@ -167,15 +177,16 @@ export default function QuantSummaryWidget({
               return (
                 <tr key={row.model} className="hover:bg-[#131C2D]">
                   <td className="py-1 font-medium text-slate-200">{row.model}</td>
-                  <td className={`py-1 text-right font-semibold ${r2z > 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                    {r2z >= 0 ? "+" : ""}
-                    {r2z.toFixed(4)}
+                  <td className={`py-1 text-right font-semibold ${typeof r2z === "number" && r2z > 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                    {typeof r2z === "number" ? `${r2z >= 0 ? "+" : ""}${r2z.toFixed(4)}` : "--"}
                   </td>
                   <td className="py-1 text-right text-amber-300">
-                    {row.hit_rate_pct.toFixed(1)}/{(row.majority_base_rate_pct ?? 50).toFixed(1)}%
+                    {typeof row.hit_rate_pct === "number"
+                      ? `${row.hit_rate_pct.toFixed(1)}/${(row.majority_base_rate_pct ?? 50).toFixed(1)}%`
+                      : "--"}
                   </td>
                   <td className="py-1 text-right text-slate-400">
-                    {row.cw_p_vs_zero !== undefined ? row.cw_p_vs_zero.toFixed(3) : "--"}
+                    {typeof row.cw_p_vs_zero === "number" ? row.cw_p_vs_zero.toFixed(3) : "--"}
                   </td>
                 </tr>
               );

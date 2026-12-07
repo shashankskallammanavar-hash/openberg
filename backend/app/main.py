@@ -48,6 +48,7 @@ class SupplyChainLinkIn(BaseModel):
     weight: float = Field(gt=0.0, le=10.0)
     label: str = ""
     relationship: str = ""
+    weight_basis: str = "User Ind AS 108 / Custom"
 
 
 class SupplyChainUpdateIn(BaseModel):
@@ -149,6 +150,71 @@ def _compute_peer_metrics(
     return out
 
 
+def _analyze_fii_dii(factor_df: pd.DataFrame, fii_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Bidirectional FII flows vs stock returns Granger causality (guarded at >= 60 aligned NSE days)."""
+    n_days = len(fii_rows)
+    latest = fii_rows[-1] if fii_rows else None
+    if factor_df.empty or n_days < 60:
+        return {
+            "available": False,
+            "n_days": n_days,
+            "aligned_days": 0,
+            "required_days": 60,
+            "latest": latest,
+            "reason": (
+                f"Accumulated {n_days}/60 daily FII/DII snapshots in SQLite. "
+                "NSE exposes only today's live FII/DII total; upload historical NSE FII/DII CSV (>= 60 sessions) to run Babu & Prabheesh (2008) / Bulsara et al. (2015) bidirectional Granger tests."
+            ),
+        }
+    try:
+        from statsmodels.tsa.api import VAR as SM_VAR
+
+        fii_df = pd.DataFrame(fii_rows)
+        fii_df["date"] = pd.to_datetime(fii_df["date"], errors="coerce")
+        fii_df = fii_df.dropna(subset=["date", "fii_net_cr"]).set_index("date").sort_index()
+        sub = factor_df[["target_ret"]].join(fii_df[["fii_net_cr"]], how="inner").dropna()
+        if len(sub) < 60 or float(sub["fii_net_cr"].std()) < 1e-8:
+            return {
+                "available": False,
+                "n_days": n_days,
+                "aligned_days": int(len(sub)),
+                "required_days": 60,
+                "latest": latest,
+                "reason": f"Only {len(sub)} aligned NSE sessions overlap with FII/DII rows (need >= 60).",
+            }
+        lag = max(1, min(5, len(sub) // 18))
+        res = SM_VAR(sub[["target_ret", "fii_net_cr"]]).fit(lag)
+        c_fii_ret = res.test_causality("target_ret", ["fii_net_cr"], kind="f")
+        c_ret_fii = res.test_causality("fii_net_cr", ["target_ret"], kind="f")
+        return {
+            "available": True,
+            "n_days": n_days,
+            "aligned_days": int(len(sub)),
+            "required_days": 60,
+            "latest": latest,
+            "lag_order": int(lag),
+            "fii_causes_ret": {
+                "f_stat": round(float(c_fii_ret.statistic), 3),
+                "p_value": round(float(c_fii_ret.pvalue), 4),
+                "significant_10pct": bool(float(c_fii_ret.pvalue) < 0.10),
+            },
+            "ret_causes_fii": {
+                "f_stat": round(float(c_ret_fii.statistic), 3),
+                "p_value": round(float(c_ret_fii.pvalue), 4),
+                "significant_10pct": bool(float(c_ret_fii.pvalue) < 0.10),
+            },
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "n_days": n_days,
+            "aligned_days": 0,
+            "required_days": 60,
+            "latest": latest,
+            "reason": f"FII/DII Granger check error: {exc}",
+        }
+
+
 def _assemble_terminal_bundle(
     raw_ticker: str,
     period: str = "3y",
@@ -164,7 +230,7 @@ def _assemble_terminal_bundle(
 
     sc = presets.ensure_supply_chain(sym)
     peer_tickers = [x["peer_ticker"] for x in sc["inputs"] + sc["outputs"]]
-    macro_list = ["^NSEI", "^INDIAVIX", "INR=X", "BZ=F", "^NSEBANK", "^TNX", "GC=F", "HG=F"]
+    macro_list = ["^NSEI", "^INDIAVIX", "^VIX", "INR=X", "DX-Y.NYB", "BZ=F", "^NSEBANK", "^TNX", "DGS2", "GC=F", "HG=F", "^NSEMDCP50"]
     all_tickers = [sym] + macro_list + peer_tickers
 
     frames = market_data.fetch_many_ohlcv(
@@ -209,9 +275,20 @@ def _assemble_terminal_bundle(
         snapshot_only=snapshot_only,
     )
 
-    macro_ctx = macro_engine.get_macro_context(force_refresh=(force_refresh and not snapshot_only))
+    macro_ctx = macro_engine.get_macro_context(force_refresh=(force_refresh and not snapshot_only), snapshot_only=snapshot_only)
     macro_df = macro_engine.get_macro_dataframe(force_refresh=False)
     rf_series = macro_engine.get_daily_rf_series(target_df.index, fallback_rf=rf_annual)
+    epu_series = pd.Series(
+        {r["month"]: float(r["epu"]) for r in db.list_macro_monthly() if r.get("epu") is not None},
+        dtype=float,
+    )
+    all_funds = db.list_fundamentals()
+    uni_frames = market_data.fetch_many_ohlcv(
+        [f["ticker"] for f in all_funds] + ["^NSEMDCP50", "^NSEI"],
+        period=period,
+        snapshot_only=True,
+    )
+    india_factors_df = fama_macbeth.compute_nse_cross_sectional_factors(all_funds, uni_frames, target_df.index)
 
     returns_df = market_data.build_return_matrix(
         frames,
@@ -228,6 +305,8 @@ def _assemble_terminal_bundle(
         rf_annual=rf_annual,
         include_macro=include_macro,
         rf_series=rf_series,
+        epu_series=epu_series,
+        india_factors_df=india_factors_df,
     )
 
     raw_ratios = market_data.fetch_financial_ratios(
@@ -235,7 +314,6 @@ def _assemble_terminal_bundle(
         force_refresh=force_refresh,
         snapshot_only=snapshot_only,
     )
-    all_funds = db.list_fundamentals()
     peer_pes = [float(f["pe_ratio"]) for f in all_funds if f.get("pe_ratio") and 0 < float(f["pe_ratio"]) < 150]
     peer_median_pe = float(sorted(peer_pes)[len(peer_pes) // 2]) if peer_pes else None
     ratios_res = ratios.evaluate_financial_ratios(
@@ -253,8 +331,16 @@ def _assemble_terminal_bundle(
         outputs=sc["outputs"],
     )
     peer_betas = capm_apt.compute_individual_peer_betas(factor_df, returns_df, sc["inputs"], sc["outputs"])
+    size_matched_check = capm_apt.compute_size_matched_momentum_check(
+        factor_df,
+        returns_df,
+        sc["inputs"],
+        sc["outputs"],
+        all_funds,
+    )
     var_res = supply_chain_var.run_production_network_var(factor_df)
-    ev_res = event_garch.run_event_study(factor_df, news, mpc_events=macro_engine.RBI_MPC_EVENTS)
+    mpc_events = macro_engine.get_mpc_events(force_refresh=(force_refresh and not snapshot_only))
+    ev_res = event_garch.run_event_study(factor_df, news, mpc_events=mpc_events)
     garch_res = event_garch.run_garch_x(factor_df)
     ml_res = ml_shap.run_ml_and_shap(
         factor_df,
@@ -264,7 +350,15 @@ def _assemble_terminal_bundle(
         inputs=sc["inputs"],
         outputs=sc["outputs"],
     )
-    macro_apt_res = macro_apt.run_monthly_macro_apt(sym, frames, macro_df)
+    macro_apt_res = macro_apt.run_monthly_macro_apt(
+        sym,
+        frames,
+        macro_df,
+        df_daily=factor_df,
+        mpc_events=mpc_events,
+        ois_rows=db.list_ois(),
+    )
+    fii_dii_res = _analyze_fii_dii(factor_df, db.list_fii_dii())
     bt_res = backtest.run_oos_backtest(
         factor_df,
         ex_post_attr_oos_pred=apt_res.get("ex_post_attr_oos_pred"),
@@ -306,6 +400,7 @@ def _assemble_terminal_bundle(
         causal_leaderboard.extend(
             [
                 {"model": "Causal Expanding Ridge (t-1)", **(cf.get("ridge_oos") or {})},
+                {"model": "Sign-Restricted (C&T 2008)", **(cf.get("ct_oos") or {})},
                 {"model": "Causal APT OLS (t-1)", **(cf.get("ols_oos") or {})},
             ]
         )
@@ -354,24 +449,10 @@ def _assemble_terminal_bundle(
         "inputs": _compute_peer_metrics(sym, sc["inputs"], frames, returns_df),
         "outputs": _compute_peer_metrics(sym, sc["outputs"], frames, returns_df),
         "individual_betas": peer_betas,
+        "size_matched_check": size_matched_check,
         "is_auto_default": is_auto_default,
         "is_curated_preset": sym in presets.SUPPLY_CHAIN_PRESETS,
     }
-    advisor_res = advisor.generate_investment_suggestion(
-        ticker=sym,
-        quote=quote_obj,
-        fundamental=fund,
-        supply_chain=sc_metrics,
-        news=news,
-        capm_apt=apt_res,
-        var_res=var_res,
-        event_study=ev_res,
-        garch_x=garch_res,
-        ml_shap=ml_res,
-        macro_apt=macro_apt_res,
-        macro_context=macro_ctx,
-        ratios_res=ratios_res,
-    )
 
     snap_key = "|".join(
         [
@@ -393,6 +474,55 @@ def _assemble_terminal_bundle(
         "macro_month": macro_ctx.get("as_of_month", ""),
         "calendar_mode": "NSE-only (^NSEI); cross-border lagged < t; >=15:30 IST news shifted +1d",
     }
+
+    # Log Mode 2 evaluated specifications into persistent HLZ (2016) trial registry
+    max_abs_t = float(cf.get("max_abs_t") or 0.0)
+    n_cf_feats = len(cf.get("feature_names") or [])
+    trial_specs: list[tuple[str, dict[str, Any] | None, float, int]] = [
+        ("Causal Expanding Ridge (t-1)", cf.get("ridge_oos"), max_abs_t, n_cf_feats),
+        ("Sign-Restricted (C&T 2008)", cf.get("ct_oos"), max_abs_t, n_cf_feats),
+        ("Causal APT OLS (t-1)", cf.get("ols_oos"), max_abs_t, n_cf_feats),
+        ("Causal XGBoost (t-1)", ml_res.get("xgboost_oos"), max_abs_t, len(ml_res.get("causal_feature_names") or [])),
+        ("Causal ML Ridge (t-1)", ml_res.get("ridge_oos"), max_abs_t, len(ml_res.get("causal_feature_names") or [])),
+        (f"Production-Network VAR({var_res.get('lag_order')})", var_res.get("oos"), max_abs_t, 4 * int(var_res.get("lag_order") or 1)),
+    ]
+    for m_name, m_oos, t_stat_val, n_f in trial_specs:
+        if isinstance(m_oos, dict) and int(m_oos.get("n_oos") or 0) >= 10:
+            db.log_model_trial(
+                ticker=sym,
+                snapshot_id=snapshot_meta["id"],
+                model_name=m_name,
+                max_abs_t=t_stat_val,
+                cw_t=float(m_oos.get("cw_stat_vs_zero") or 0.0),
+                oos_r2_zero=float(m_oos.get("oos_r2_vs_zero") or 0.0),
+                n_features=n_f,
+            )
+    all_trials = db.list_model_trials(limit=250)
+    sym_trials = [t for t in all_trials if t.get("ticker") == sym]
+    hlz_audit = {
+        "ticker_trials": len(sym_trials),
+        "trial_count": len(all_trials),
+        "hlz_t_hurdle": 3.0,
+        "trials_clearing_3": sum(1 for t in all_trials if max(abs(float(t.get("cw_t") or 0.0)), abs(float(t.get("max_abs_t") or 0.0))) >= 3.0),
+        "recent_trials": sym_trials[:15],
+    }
+
+    advisor_res = advisor.generate_investment_suggestion(
+        ticker=sym,
+        quote=quote_obj,
+        fundamental=fund,
+        supply_chain=sc_metrics,
+        news=news,
+        capm_apt=apt_res,
+        var_res=var_res,
+        event_study=ev_res,
+        garch_x=garch_res,
+        ml_shap=ml_res,
+        macro_apt=macro_apt_res,
+        macro_context=macro_ctx,
+        ratios_res=ratios_res,
+        hlz_audit=hlz_audit,
+    )
 
     return {
         "ticker": sym,
@@ -420,6 +550,8 @@ def _assemble_terminal_bundle(
             "garch_x": garch_res,
             "ml_shap": ml_res,
             "backtest": bt_res,
+            "fii_dii": fii_dii_res,
+            "hlz_audit": hlz_audit,
         },
     }
 
@@ -521,7 +653,7 @@ def export_factor_panel_csv(
     sym = presets.normalize_ticker(ticker)
     sc = presets.ensure_supply_chain(sym)
     peer_tickers = [x["peer_ticker"] for x in sc["inputs"] + sc["outputs"]]
-    macro_list = ["^NSEI", "^INDIAVIX", "INR=X", "BZ=F", "^NSEBANK", "^TNX", "GC=F", "HG=F"]
+    macro_list = ["^NSEI", "^INDIAVIX", "^VIX", "INR=X", "DX-Y.NYB", "BZ=F", "^NSEBANK", "^TNX", "DGS2", "GC=F", "HG=F", "^NSEMDCP50"]
     all_tickers = [sym] + macro_list + peer_tickers
     frames = market_data.fetch_many_ohlcv(all_tickers, period=period, snapshot_only=True)
     target_df = frames.get(sym)
@@ -529,6 +661,17 @@ def export_factor_panel_csv(
         raise HTTPException(status_code=404, detail=f"No cached prices for {sym}.")
     news = news_engine.get_news_for_ticker(sym, snapshot_only=True)
     rf_series = macro_engine.get_daily_rf_series(target_df.index, fallback_rf=rf)
+    epu_series = pd.Series(
+        {r["month"]: float(r["epu"]) for r in db.list_macro_monthly() if r.get("epu") is not None},
+        dtype=float,
+    )
+    all_funds = db.list_fundamentals()
+    uni_frames = market_data.fetch_many_ohlcv(
+        [f["ticker"] for f in all_funds] + ["^NSEMDCP50", "^NSEI"],
+        period=period,
+        snapshot_only=True,
+    )
+    india_factors_df = fama_macbeth.compute_nse_cross_sectional_factors(all_funds, uni_frames, target_df.index)
     returns_df = market_data.build_return_matrix(frames, nse_calendar_only=True, lag_foreign=True)
     factor_df = capm_apt.prepare_factor_dataset(
         target_ticker=sym,
@@ -540,6 +683,8 @@ def export_factor_panel_csv(
         rf_annual=rf,
         include_macro=include_macro,
         rf_series=rf_series,
+        epu_series=epu_series,
+        india_factors_df=india_factors_df,
     )
     if factor_df.empty:
         raise HTTPException(status_code=404, detail=f"Insufficient aligned rows for {sym}.")
@@ -562,6 +707,7 @@ def update_supply_chain(ticker: str, body: SupplyChainUpdateIn) -> dict[str, Any
             "label": lnk.label or lnk.peer_ticker.upper().split(".")[0],
             "relationship": lnk.relationship or ("Upstream input supplier" if lnk.role == "input" else "Downstream customer"),
             "source": "User",
+            "weight_basis": lnk.weight_basis or "User Ind AS 108 / Custom",
         }
         for lnk in body.links
     ]
@@ -592,6 +738,7 @@ async def upload_supply_chain_csv(ticker: str, file: UploadFile = File(...)) -> 
                 "label": (row.get("label") or peer.split(".")[0]).strip(),
                 "relationship": (row.get("relationship") or "").strip(),
                 "source": "User CSV",
+                "weight_basis": (row.get("weight_basis") or "User CSV Weight").strip(),
             }
         )
     if not links:
@@ -606,16 +753,18 @@ def get_fama_macbeth(
     rf: float = Query(default=0.067, ge=0.0, le=0.25),
     target: str = "MARUTI.NS",
     refresh: bool = False,
+    live_only: bool = True,
 ) -> dict[str, Any]:
     funds = db.list_fundamentals()
     tickers = ["^NSEI"] + [f["ticker"] for f in funds]
     frames = market_data.fetch_many_ohlcv(tickers, period=period, force_refresh=refresh)
-    returns_df = market_data.build_return_matrix(frames)
+    returns_df = market_data.build_return_matrix(frames, nse_calendar_only=True, lag_foreign=True)
     return fama_macbeth.run_fama_macbeth(
         fundamentals=funds,
         returns_df=returns_df,
         rf_annual=rf,
         target_ticker=presets.normalize_ticker(target),
+        live_only=live_only,
     )
 
 
@@ -878,4 +1027,101 @@ def macro_csv_template() -> str:
     writer.writerow(["month", "repo_rate", "yield_10y", "cpi_yoy"])
     for r in db.list_macro_monthly()[-12:]:
         writer.writerow([r["month"], r.get("repo_rate", ""), r.get("yield_10y", ""), r.get("cpi_yoy", "")])
+    return buf.getvalue()
+
+
+@app.get("/api/trials")
+def list_trials(ticker: str | None = None, limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+    sym = presets.normalize_ticker(ticker) if ticker else None
+    all_rows = db.list_model_trials(ticker=None, limit=500)
+    rows = [r for r in all_rows if r.get("ticker") == sym][:limit] if sym else all_rows[:limit]
+    clearing = sum(
+        1 for r in all_rows if max(abs(float(r.get("cw_t") or 0.0)), abs(float(r.get("max_abs_t") or 0.0))) >= 3.0
+    )
+    return {
+        "total_trials": len(all_rows),
+        "hlz_t_hurdle": 3.0,
+        "trials_clearing_3": clearing,
+        "items": rows,
+    }
+
+
+@app.get("/api/fii-dii")
+def list_fii_dii_ledger(limit: int = Query(default=60, ge=1, le=500)) -> dict[str, Any]:
+    rows = db.list_fii_dii()
+    return {
+        "count": len(rows),
+        "required_days": 60,
+        "items": list(reversed(rows[-limit:])),
+    }
+
+
+@app.post("/api/fii-dii/upload-csv")
+async def upload_fii_dii_csv(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw = (await file.read()).decode("utf-8", errors="ignore")
+    updated = macro_engine.import_fii_dii_csv(raw)
+    if updated == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="No valid FII/DII rows parsed. Expected columns: date,fii_net_cr,dii_net_cr",
+        )
+    rows = db.list_fii_dii()
+    return {
+        "updated": updated,
+        "count": len(rows),
+        "items": list(reversed(rows[-30:])),
+    }
+
+
+@app.get("/api/fii-dii/template-csv", response_class=PlainTextResponse)
+def fii_dii_csv_template() -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["date", "fii_net_cr", "dii_net_cr"])
+    rows = db.list_fii_dii()
+    if rows:
+        for r in rows[-10:]:
+            writer.writerow([r["date"], r.get("fii_net_cr", ""), r.get("dii_net_cr", "")])
+    else:
+        writer.writerow(["2026-12-07", "438.35", "-1009.40"])
+    return buf.getvalue()
+
+
+@app.get("/api/ois")
+def list_ois_ledger(limit: int = Query(default=60, ge=1, le=500)) -> dict[str, Any]:
+    rows = db.list_ois()
+    return {
+        "count": len(rows),
+        "items": list(reversed(rows[-limit:])),
+    }
+
+
+@app.post("/api/ois/upload-csv")
+async def upload_ois_csv(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw = (await file.read()).decode("utf-8", errors="ignore")
+    updated = macro_engine.import_ois_csv(raw)
+    if updated == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="No valid OIS rows parsed. Expected columns: date,ois_3m,ois_1y,ois_5y",
+        )
+    rows = db.list_ois()
+    return {
+        "updated": updated,
+        "count": len(rows),
+        "items": list(reversed(rows[-30:])),
+    }
+
+
+@app.get("/api/ois/template-csv", response_class=PlainTextResponse)
+def ois_csv_template() -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["date", "ois_3m", "ois_1y", "ois_5y"])
+    rows = db.list_ois()
+    if rows:
+        for r in rows[-10:]:
+            writer.writerow([r["date"], r.get("ois_3m", ""), r.get("ois_1y", ""), r.get("ois_5y", "")])
+    else:
+        writer.writerow(["2026-12-04", "6.42", "6.51", "6.29"])
     return buf.getvalue()

@@ -16,6 +16,7 @@ type SubTab = "verdict" | "apt" | "ratios" | "macro" | "var" | "fama" | "event" 
 export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps) {
   const [tab, setTab] = useState<SubTab>("apt");
   const [fm, setFm] = useState<FamaMacBethResult | null>(null);
+  const [fmLiveOnly, setFmLiveOnly] = useState<boolean>(true);
   const [fmError, setFmError] = useState<string | null>(null);
   const [scatterX, setScatterX] = useState<"median_age" | "employees" | "effective_tax_rate_pct" | "beta_mkt">("median_age");
   const [scatterY, setScatterY] = useState<"ann_return_pct" | "pe_ratio">("ann_return_pct");
@@ -30,6 +31,7 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
       period: bundle.period,
       rf: bundle.rf_annual,
       target: bundle.ticker,
+      live_only: fmLiveOnly,
     })
       .then((res) => {
         if (!cancelled) setFm(res);
@@ -40,10 +42,12 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
     return () => {
       cancelled = true;
     };
-  }, [tab, fm, fmError, bundle.period, bundle.rf_annual, bundle.ticker]);
+  }, [tab, fm, fmError, fmLiveOnly, bundle.period, bundle.rf_annual, bundle.ticker]);
 
-  const { capm_apt, macro_apt, var: varRes, event_study, garch_x, ml_shap, leaderboard, backtest } = bundle.models;
+  const { capm_apt, macro_apt, var: varRes, event_study, garch_x, ml_shap, leaderboard, backtest, fii_dii, hlz_audit } = bundle.models;
   const ratios = bundle.ratios;
+  const sizeMatched = bundle.supply_chain.size_matched_check;
+  const mpcSurprise = macro_apt?.mpc_surprise;
 
   return (
     <div className="p-4 max-w-7xl mx-auto space-y-4 font-mono text-xs">
@@ -72,19 +76,20 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
                 <div className="mt-1 flex items-baseline justify-between gap-1">
                   <span
                     className={`text-xs font-bold ${
-                      r2z > 0 ? "text-emerald-400" : "text-rose-400"
+                      typeof r2z === "number" && r2z > 0 ? "text-emerald-400" : "text-rose-400"
                     }`}
                   >
-                    R²₀ {r2z >= 0 ? "+" : ""}
-                    {r2z.toFixed(4)}
+                    R²₀ {typeof r2z === "number" ? `${r2z >= 0 ? "+" : ""}${r2z.toFixed(4)}` : "--"}
                   </span>
                   <span className="text-[10px] text-amber-300">
-                    {m.hit_rate_pct.toFixed(1)}/{(m.majority_base_rate_pct ?? 50).toFixed(1)}%
+                    {typeof m.hit_rate_pct === "number"
+                      ? `${m.hit_rate_pct.toFixed(1)}/${(m.majority_base_rate_pct ?? 50).toFixed(1)}%`
+                      : "--"}
                   </span>
                 </div>
                 <div className="mt-0.5 flex justify-between text-[10px] text-slate-500">
-                  <span>RMSE {m.rmse_bps.toFixed(0)}</span>
-                  <span>{m.cw_p_vs_zero !== undefined ? `CW p=${m.cw_p_vs_zero.toFixed(2)}` : ""}</span>
+                  <span>{typeof m.rmse_bps === "number" ? `RMSE ${m.rmse_bps.toFixed(0)}` : "Lag VAR"}</span>
+                  <span>{typeof m.cw_p_vs_zero === "number" ? `CW p=${m.cw_p_vs_zero.toFixed(2)}` : ""}</span>
                 </div>
               </div>
             );
@@ -145,13 +150,14 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
               </div>
               <div className="grid grid-cols-1 md:grid-cols-4 gap-3 tabular-nums">
                 <div className="rounded border border-[#1C273A] bg-[#0E1522] p-2.5">
-                  <div className="text-[10px] text-slate-400">CAUSAL EXPANDING RIDGE NEXT-DAY</div>
+                  <div className="text-[10px] text-slate-400">CAUSAL EXPANDING RIDGE · C&amp;T (2008)</div>
                   <div className="mt-1 text-lg font-bold text-white">
                     {(capm_apt.causal_forecast.next_day_ridge_bps ?? 0) >= 0 ? "+" : ""}
                     {(capm_apt.causal_forecast.next_day_ridge_bps ?? 0).toFixed(1)} bps
                   </div>
                   <div className="mt-0.5 text-[10px] text-slate-400">
-                    OLS next-day: {(capm_apt.causal_forecast.next_day_ols_bps ?? 0).toFixed(1)} bps
+                    C&amp;T 2008: {(capm_apt.causal_forecast.next_day_ct_bps ?? 0) >= 0 ? "+" : ""}
+                    {(capm_apt.causal_forecast.next_day_ct_bps ?? 0).toFixed(1)} bps · OLS: {(capm_apt.causal_forecast.next_day_ols_bps ?? 0).toFixed(1)} bps
                   </div>
                 </div>
                 <div className="rounded border border-[#1C273A] bg-[#0E1522] p-2.5">
@@ -218,6 +224,17 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
                       ))}
                     </tbody>
                   </table>
+                </div>
+              )}
+
+              {hlz_audit && (
+                <div className="rounded border border-amber-500/30 bg-[#0E1522] px-3 py-2 text-[10px] flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-amber-300 font-semibold">
+                    HARVEY–LIU–ZHU (2016) MULTIPLE-TESTING AUDIT: {hlz_audit.trial_count} specifications logged ({hlz_audit.trials_clearing_3} clearing |t| ≥ {hlz_audit.hlz_t_hurdle.toFixed(1)})
+                  </span>
+                  <span className="text-slate-400 tabular-nums">
+                    Ticker trials: {hlz_audit.ticker_trials} · Max causal |t|={(capm_apt.causal_forecast.max_abs_t ?? 0).toFixed(2)}
+                  </span>
                 </div>
               )}
             </div>
@@ -517,8 +534,9 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
               {varRes.reason}
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-5 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3">
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div className="lg:col-span-5 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3">
                 <div className="mb-2 font-semibold text-amber-300">
                   GRANGER CAUSALITY F-TESTS (VAR LAG ORDER = {varRes.lag_order})
                 </div>
@@ -576,6 +594,42 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
                 <IrfSvgChart data={varRes.irf ?? []} />
               </div>
             </div>
+
+            {sizeMatched?.available && (
+              <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-amber-300">
+                    COHEN–FRAZZINI (2008) VS SIZE-MATCHED PEER MOMENTUM CHECK (arXiv 2301.11394)
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    Compares t-1 supply-chain baskets against value-weighted &amp; market-cap-matched NSE baskets
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-6 gap-2 text-[11px] tabular-nums">
+                  {[
+                    { key: "output_hand_weighted", label: "Output (Hand Wt)", row: sizeMatched.output_hand_weighted },
+                    { key: "output_value_weighted", label: "Output (MCap Wt)", row: sizeMatched.output_value_weighted },
+                    { key: "output_equal_weighted", label: "Output (Equal Wt)", row: sizeMatched.output_equal_weighted },
+                    { key: "input_hand_weighted", label: "Input (Hand Wt)", row: sizeMatched.input_hand_weighted },
+                    { key: "small_cap_peers", label: "Small-Cap Peers", row: sizeMatched.small_cap_peers },
+                    { key: "large_cap_peers", label: "Large-Cap Peers", row: sizeMatched.large_cap_peers },
+                  ]
+                    .filter((item) => item.row != null)
+                    .map((item) => (
+                      <div key={item.key} className="rounded border border-[#192335] bg-[#0E1522] p-2">
+                        <div className="text-[10px] text-slate-400">{item.label}</div>
+                        <div className={`mt-0.5 font-bold ${item.row!.beta >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                          β {item.row!.beta >= 0 ? "+" : ""}{item.row!.beta.toFixed(3)}
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          t={item.row!.t_stat.toFixed(2)} (p={item.row!.p_value.toFixed(2)}) · n={item.row!.n_peers}
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
+            </div>
           )}
         </div>
       )}
@@ -583,6 +637,34 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
       {/* TAB 3: FAMA-MACBETH */}
       {tab === "fama" && (
         <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#1C273A] bg-[#0B111B] px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="font-semibold text-amber-300">PASS-1 ROLLING TRAILING 252D BETAS + LIVE-FILING GATE</span>
+              {fm?.skipped_benchmark !== undefined && fm.skipped_benchmark > 0 && (
+                <span className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-300">
+                  Excluded {fm.skipped_benchmark} Benchmark Estimate firm(s)
+                </span>
+              )}
+              {fm?.omitted_notes?.map((n) => (
+                <span key={n} className="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] text-sky-300">
+                  {n}
+                </span>
+              ))}
+            </div>
+            <label className="flex items-center gap-1.5 text-[11px] cursor-pointer text-emerald-300">
+              <input
+                type="checkbox"
+                checked={fmLiveOnly}
+                onChange={(e) => {
+                  setFmLiveOnly(e.target.checked);
+                  setFm(null);
+                  setFmError(null);
+                }}
+                className="accent-emerald-400"
+              />
+              <span>Live / CSV Filings Only (Exclude Benchmark Estimates)</span>
+            </label>
+          </div>
           {fmLoading ? (
             <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-8 text-center text-amber-300">
               Estimating Pass-1 betas & Pass-2 monthly cross-sectional regressions across 24 NSE firms...
@@ -1003,8 +1085,133 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
                     <span className="font-semibold text-amber-300">
                       INDIA POLICY RATE, 10Y G-SEC & CPI (%)
                     </span>
+                    <span className="text-[10px] text-slate-400">
+                      IIP {bundle.macro_context?.iip_month ?? "--"} ({bundle.macro_context?.iip_source ?? "--"}) · EPU {bundle.macro_context?.epu_month ?? "--"} ({bundle.macro_context?.epu_source ?? "--"})
+                    </span>
                   </div>
                   <MacroHistorySvg timeline={macro_apt.timeline ?? []} />
+                </div>
+              </div>
+
+              {/* RBI MPC Surprise Regression (RBI WP 03/2024) & FII/DII Granger Ledger */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div className="lg:col-span-7 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-amber-300">
+                      RBI MPC ANNOUNCEMENT-DAY SURPRISE REGRESSION (RBI WP 03/2024)
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      {mpcSurprise?.source_mode ?? "^NSEBANK Proxy"}
+                    </span>
+                  </div>
+                  {mpcSurprise?.available ? (
+                    <>
+                      <div className="grid grid-cols-3 gap-2 text-[11px] tabular-nums">
+                        <div className="rounded border border-[#192335] bg-[#0E1522] p-2">
+                          <div className="text-[10px] text-slate-400">TARGET SURPRISE β (per 10bps)</div>
+                          <div className="font-bold text-white">
+                            {mpcSurprise.target_beta_per_10bps !== null && mpcSurprise.target_beta_per_10bps !== undefined
+                              ? `${mpcSurprise.target_beta_per_10bps >= 0 ? "+" : ""}${mpcSurprise.target_beta_per_10bps.toFixed(3)}%`
+                              : "--"}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            t={mpcSurprise.target_t_stat?.toFixed(2) ?? "--"} · p={mpcSurprise.target_p_value?.toFixed(3) ?? "--"}
+                          </div>
+                        </div>
+                        <div className="rounded border border-[#192335] bg-[#0E1522] p-2">
+                          <div className="text-[10px] text-slate-400">PATH SURPRISE β (OIS 1Y-3M)</div>
+                          <div className="font-bold text-sky-300">
+                            {mpcSurprise.path_beta_per_10bps !== null && mpcSurprise.path_beta_per_10bps !== undefined
+                              ? `${mpcSurprise.path_beta_per_10bps >= 0 ? "+" : ""}${mpcSurprise.path_beta_per_10bps.toFixed(3)}%`
+                              : "Upload OIS CSV"}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            p={mpcSurprise.path_p_value !== null && mpcSurprise.path_p_value !== undefined ? mpcSurprise.path_p_value.toFixed(3) : "--"}
+                          </div>
+                        </div>
+                        <div className="rounded border border-[#192335] bg-[#0E1522] p-2">
+                          <div className="text-[10px] text-slate-400">MPC SAMPLE FIT</div>
+                          <div className="font-bold text-emerald-300">
+                            n={mpcSurprise.n_mpc_days ?? 0} days
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            R²={mpcSurprise.r2 !== null && mpcSurprise.r2 !== undefined ? `${(mpcSurprise.r2 * 100).toFixed(1)}%` : "--"}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto max-h-48 overflow-y-auto">
+                        <table className="w-full text-left text-[10px] tabular-nums">
+                          <thead>
+                            <tr className="border-b border-[#1C273A] text-slate-400">
+                              <th className="py-1">MPC DATE</th>
+                              <th className="py-1">ACTION</th>
+                              <th className="py-1 text-right">SURPRISE (BPS)</th>
+                              <th className="py-1 text-right">STOCK EXCESS %</th>
+                              <th className="py-1 text-right">NIFTY EXCESS %</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#141D2D]">
+                            {(mpcSurprise.events ?? []).slice(0, 8).map((ev) => (
+                              <tr key={ev.date} className="hover:bg-[#101827]">
+                                <td className="py-1 text-amber-300">{ev.date}</td>
+                                <td className="py-1 text-slate-300">{ev.action} ({ev.policy_bps >= 0 ? "+" : ""}{ev.policy_bps}bps)</td>
+                                <td className="py-1 text-right text-slate-200">{ev.surprise_bps >= 0 ? "+" : ""}{ev.surprise_bps.toFixed(1)}</td>
+                                <td className={`py-1 text-right font-semibold ${ev.stock_excess_pct >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                                  {ev.stock_excess_pct >= 0 ? "+" : ""}{ev.stock_excess_pct.toFixed(2)}%
+                                </td>
+                                <td className="py-1 text-right text-slate-400">
+                                  {ev.mkt_excess_pct >= 0 ? "+" : ""}{ev.mkt_excess_pct.toFixed(2)}%
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="text-slate-400">{mpcSurprise?.reason ?? "Insufficient MPC days aligned."}</div>
+                  )}
+                </div>
+
+                <div className="lg:col-span-5 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-amber-300">
+                      FII / DII BIDIRECTIONAL GRANGER LEDGER
+                    </span>
+                    <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300">
+                      {fii_dii?.n_days ?? 0}/{fii_dii?.required_days ?? 60} days
+                    </span>
+                  </div>
+                  {fii_dii?.latest && (
+                    <div className="rounded border border-[#192335] bg-[#0E1522] p-2 text-[11px] flex justify-between tabular-nums">
+                      <span className="text-slate-400">Latest ({fii_dii.latest.date} · {fii_dii.latest.source}):</span>
+                      <span className="text-slate-200">
+                        FII <strong className={(fii_dii.latest.fii_net_cr ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}>₹{fii_dii.latest.fii_net_cr?.toLocaleString("en-IN") ?? "--"}Cr</strong> · DII <strong className="text-sky-300">₹{fii_dii.latest.dii_net_cr?.toLocaleString("en-IN") ?? "--"}Cr</strong>
+                      </span>
+                    </div>
+                  )}
+                  {fii_dii?.available ? (
+                    <div className="grid grid-cols-2 gap-2 text-[11px] tabular-nums">
+                      <div className="rounded border border-[#192335] bg-[#0E1522] p-2">
+                        <div className="text-[10px] text-slate-400">FII → STOCK (VAR {fii_dii.lag_order})</div>
+                        <div className="font-bold text-slate-100">F={fii_dii.fii_causes_ret?.f_stat} (p={fii_dii.fii_causes_ret?.p_value})</div>
+                        <div className={fii_dii.fii_causes_ret?.significant_10pct ? "text-emerald-400 text-[10px]" : "text-slate-400 text-[10px]"}>
+                          {fii_dii.fii_causes_ret?.significant_10pct ? "Significant flow lead (10%)" : "No flow Granger lead"}
+                        </div>
+                      </div>
+                      <div className="rounded border border-[#192335] bg-[#0E1522] p-2">
+                        <div className="text-[10px] text-slate-400">STOCK → FII (Feedback)</div>
+                        <div className="font-bold text-slate-100">F={fii_dii.ret_causes_fii?.f_stat} (p={fii_dii.ret_causes_fii?.p_value})</div>
+                        <div className={fii_dii.ret_causes_fii?.significant_10pct ? "text-amber-300 text-[10px]" : "text-slate-400 text-[10px]"}>
+                          {fii_dii.ret_causes_fii?.significant_10pct ? "Return-chasing feedback (10%)" : "No return feedback"}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      {fii_dii?.reason ?? "Accumulating daily NSE FII/DII snapshots (requires >= 60 days or historical CSV upload in Universe & CSV)."}
+                    </p>
+                  )}
                 </div>
               </div>
             </div>

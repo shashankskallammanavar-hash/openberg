@@ -39,6 +39,7 @@ def generate_investment_suggestion(
     macro_apt: dict[str, Any] | None = None,
     macro_context: dict[str, Any] | None = None,
     ratios_res: dict[str, Any] | None = None,
+    hlz_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     spot = float(quote.get("price") or 0.0)
 
@@ -53,9 +54,10 @@ def generate_investment_suggestion(
 
     # 1. Causal Next-Session Point Forecast (consensus of t-1 causal models only)
     next_ridge = causal.get("next_day_ridge_bps")
+    next_ct = causal.get("next_day_ct_bps")
     next_ols = causal.get("next_day_ols_bps")
     next_xgb = ml_shap.get("causal_next_day_xgb_bps") if ml_shap.get("available") else None
-    valid_forecasts = [float(x) for x in (next_ridge, next_xgb) if x is not None and np.isfinite(x)]
+    valid_forecasts = [float(x) for x in (next_ridge, next_ct, next_xgb) if x is not None and np.isfinite(x)]
     if not valid_forecasts and next_ols is not None:
         valid_forecasts = [float(next_ols)]
     expected_next_bps = round(float(np.mean(valid_forecasts)), 1) if valid_forecasts else 0.0
@@ -73,8 +75,10 @@ def generate_investment_suggestion(
     band_1d_95_high_bps = round(expected_next_bps + q975_bps, 1)
 
     # Best causal model OOS calibration vs majority base rate & Clark-West benchmark
+    ct_oos = causal.get("ct_oos") or {}
     causal_candidates = [
         ("Causal Expanding Ridge", ridge_oos),
+        ("Sign-Restricted (C&T 2008)", ct_oos),
         ("Causal APT OLS (t-1)", ols_oos),
         ("Causal XGBoost (t-1)", ml_xgb_oos),
         ("Causal ML Ridge (t-1)", ml_ridge_oos),
@@ -181,7 +185,7 @@ def generate_investment_suggestion(
             "mode": "Causal Forecast",
             "rationale": (
                 f"Point forecast {expected_next_bps:+.1f} bps (80% residual band {band_1d_80_low_bps:+.0f}..{band_1d_80_high_bps:+.0f} bps). "
-                f"Ridge next-day={next_ridge if next_ridge is not None else '--'} bps, XGBoost={next_xgb if next_xgb is not None else '--'} bps; "
+                f"Ridge={next_ridge if next_ridge is not None else '--'}, C&T={next_ct if next_ct is not None else '--'}, XGB={next_xgb if next_xgb is not None else '--'} bps; "
                 f"best OOS R² vs Zero={causal_r2_zero:+.4f}, Hit={hit_pct:.1f}% vs Base={base_pct:.1f}% (CW p={cw_p:.3f})."
             ),
         },
@@ -251,9 +255,11 @@ def generate_investment_suggestion(
         },
     ]
 
+    hlz_info = hlz_audit or {}
     playbook = [
         f"Causal Forecast & Error Band: Expected next-day excess return {expected_next_bps:+.1f} bps; empirical 80% OOS interval is {band_1d_80_low_bps:+.0f} to {band_1d_80_high_bps:+.0f} bps (95%: {band_1d_95_low_bps:+.0f} to {band_1d_95_high_bps:+.0f} bps).",
         f"Statistical Benchmark Check: {best_name} achieves {hit_pct:.1f}% hit rate vs {base_pct:.1f}% majority base rate (binomial p={binom_p:.3f}, Clark-West p={cw_p:.3f}).",
+        f"Harvey–Liu–Zhu (2016) Audit: {hlz_info.get('trial_count', 0)} causal specification trials logged across sessions ({hlz_info.get('trials_clearing_3', 0)} clearing |t| >= {hlz_info.get('hlz_t_hurdle', 3.0):.1f} data-mining hurdle).",
         f"Position Sizing Only (Not Direction): Conditional volatility {cond_vol:.1f}% implies {alloc_tier} and an illustrative 20D 90% price envelope of ₹{band_20d_low:,.1f}–₹{band_20d_high:,.1f}.",
         f"Day-of-Week Timing: Mean weekday F-test p={dow_mean.get('p_value', '--')}; GARCH weekday vol LR-test p={dow_vol.get('p_value', '--')}."
         + (f" Prefer staging execution near {calmest_day}." if dow_vol.get("significant") else " Prioritize fundamentals over weekday effects."),

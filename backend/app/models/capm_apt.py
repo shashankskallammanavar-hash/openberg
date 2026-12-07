@@ -222,6 +222,8 @@ def prepare_factor_dataset(
     rf_annual: float = 0.067,
     include_macro: bool = True,
     rf_series: pd.Series | None = None,
+    epu_series: pd.Series | None = None,
+    india_factors_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Assemble clean NSE-calendar daily modeling DataFrame with both contemporaneous (`t`)
     and causal prior-close (`t-1` / pre-open) columns."""
@@ -272,16 +274,32 @@ def prepare_factor_dataset(
             else 0.0
         )
         df["d_us10y"] = aligned_rets["^TNX"].fillna(0.0) if "^TNX" in aligned_rets.columns else 0.0
+        df["d_us2y"] = aligned_rets["DGS2"].fillna(0.0) if "DGS2" in aligned_rets.columns else 0.0
+        df["d_usvix"] = aligned_rets["^VIX"].fillna(0.0) if "^VIX" in aligned_rets.columns else 0.0
+        df["d_dxy"] = aligned_rets["DX-Y.NYB"].fillna(0.0) if "DX-Y.NYB" in aligned_rets.columns else 0.0
         df["d_gold"] = aligned_rets["GC=F"].fillna(0.0) if "GC=F" in aligned_rets.columns else 0.0
         df["d_copper"] = aligned_rets["HG=F"].fillna(0.0) if "HG=F" in aligned_rets.columns else 0.0
 
+        # Strictly trailing 120-day OLS residual so future ^NSEBANK never leaks into past d_bank_resid
         if "^NSEBANK" in aligned_rets.columns and len(df) >= 20:
-            bank_r = aligned_rets["^NSEBANK"].fillna(0.0)
-            try:
-                bfit = sm.OLS(bank_r, sm.add_constant(df["mkt_ret"], has_constant="add")).fit()
-                df["d_bank_resid"] = bfit.resid
-            except Exception:
-                df["d_bank_resid"] = 0.0
+            bank_r = aligned_rets["^NSEBANK"].fillna(0.0).values
+            mkt_v = df["mkt_ret"].values
+            resids = np.zeros(len(df), dtype=float)
+            for idx_b in range(len(df)):
+                if idx_b < 20:
+                    resids[idx_b] = bank_r[idx_b] - mkt_v[idx_b]
+                    continue
+                w0 = max(0, idx_b - 120)
+                xm = mkt_v[w0:idx_b]
+                yb = bank_r[w0:idx_b]
+                var_m = float(np.var(xm))
+                if var_m > 1e-12:
+                    beta_b = float(np.cov(xm, yb, ddof=0)[0, 1] / var_m)
+                    alpha_b = float(np.mean(yb) - beta_b * np.mean(xm))
+                    resids[idx_b] = bank_r[idx_b] - (alpha_b + beta_b * mkt_v[idx_b])
+                else:
+                    resids[idx_b] = bank_r[idx_b] - mkt_v[idx_b]
+            df["d_bank_resid"] = resids
         else:
             df["d_bank_resid"] = 0.0
 
@@ -289,12 +307,41 @@ def prepare_factor_dataset(
         df["d_vix_lag1"] = df["d_vix"].shift(1).fillna(0.0)
         df["d_bank_lag1"] = df["d_bank_resid"].shift(1).fillna(0.0)
 
+        # Lagged monthly India EPU change (mapped strictly after 1-month publication lag)
+        if epu_series is not None and not epu_series.empty:
+            epu_pct = epu_series.sort_index().pct_change()
+            lag_map: dict[str, float] = {}
+            for m_str, val in epu_pct.dropna().items():
+                try:
+                    pub_month = (pd.to_datetime(f"{m_str}-01") + pd.DateOffset(months=1)).strftime("%Y-%m")
+                    lag_map[pub_month] = float(val)
+                except Exception:
+                    continue
+            df["d_epu_lag1m"] = [lag_map.get(dt.strftime("%Y-%m"), 0.0) for dt in df.index]
+        else:
+            df["d_epu_lag1m"] = 0.0
+
     # Strictly causal market/own lags
     df["mkt_lag1"] = df["mkt_excess"].shift(1)
     df["own_lag1"] = df["target_excess"].shift(1)
     df["own_mom5"] = df["target_excess"].rolling(5).mean().shift(1)
 
-    dow = df.index.dayofweek
+    # Gu-Kelly-Xiu (2020) microstructure controls: lagged Amihud illiquidity & 20D volatility
+    micro = market_data.compute_amihud_and_vol(target_ohlcv, df.index)
+    df["amihud_lag1"] = micro["amihud_lag1"]
+    df["amihud_5d_avg"] = micro["amihud_5d_avg"]
+    df["realized_vol_20d_lag1"] = micro["realized_vol_20d_lag1"]
+
+    # India cross-sectional factors (SMB, WML, HML_EY, LIQ) lagged strictly t-1
+    if india_factors_df is not None and not india_factors_df.empty:
+        aligned_fac = india_factors_df.reindex(df.index).fillna(0.0)
+        for col in ("smb_lag1", "hml_lag1", "wml_lag1", "liq_lag1"):
+            if col in aligned_fac.columns:
+                df[col] = aligned_fac[col]
+    elif "^NSEMDCP50" in aligned_rets.columns:
+        df["smb_lag1"] = (aligned_rets["^NSEMDCP50"].fillna(0.0) - df["mkt_ret"]).shift(1).fillna(0.0)
+
+    dow = df.index.day_of_week
     df["dow_mon"] = (dow == 0).astype(float)
     df["dow_tue"] = (dow == 1).astype(float)
     df["dow_thu"] = (dow == 3).astype(float)
@@ -319,7 +366,7 @@ def build_next_session_causal_row(
     """Assemble tomorrow's (`t+1`) strictly causal pre-open feature vector using latest closes."""
     last_dt = df.index[-1]
     next_dt = last_dt + pd.Timedelta(days=1)
-    while next_dt.dayofweek >= 5:
+    while next_dt.day_of_week >= 5:
         next_dt += pd.Timedelta(days=1)
 
     def _latest_foreign_ret(sym: str) -> float:
@@ -333,6 +380,8 @@ def build_next_session_causal_row(
         if valid_pos >= 1:
             c1 = float(s.iloc[valid_pos])
             c0 = float(s.iloc[valid_pos - 1])
+            if sym.upper() in market_data.YIELD_LEVEL_TICKERS:
+                return (c1 - c0) * 100.0
             if c0 > 0:
                 return (c1 / c0) - 1.0
         return 0.0
@@ -372,12 +421,22 @@ def build_next_session_causal_row(
         "d_usdinr": 0.0 if "INR=X" in sc_tickers else _latest_foreign_ret("INR=X"),
         "d_brent": 0.0 if "BZ=F" in sc_tickers else _latest_foreign_ret("BZ=F"),
         "d_us10y": _latest_foreign_ret("^TNX"),
+        "d_us2y": _latest_foreign_ret("DGS2"),
+        "d_usvix": _latest_foreign_ret("^VIX"),
+        "d_dxy": _latest_foreign_ret("DX-Y.NYB"),
         "d_gold": _latest_foreign_ret("GC=F"),
         "d_copper": _latest_foreign_ret("HG=F"),
-        "dow_mon": 1.0 if next_dt.dayofweek == 0 else 0.0,
-        "dow_tue": 1.0 if next_dt.dayofweek == 1 else 0.0,
-        "dow_thu": 1.0 if next_dt.dayofweek == 3 else 0.0,
-        "dow_fri": 1.0 if next_dt.dayofweek == 4 else 0.0,
+        "d_epu_lag1m": float(df["d_epu_lag1m"].iloc[-1]) if "d_epu_lag1m" in df.columns else 0.0,
+        "amihud_lag1": float(df["amihud_lag1"].iloc[-1]) if "amihud_lag1" in df.columns else 0.0,
+        "realized_vol_20d_lag1": float(df["realized_vol_20d_lag1"].iloc[-1]) if "realized_vol_20d_lag1" in df.columns else 20.0,
+        "smb_lag1": float(df["smb_lag1"].iloc[-1]) if "smb_lag1" in df.columns else 0.0,
+        "hml_lag1": float(df["hml_lag1"].iloc[-1]) if "hml_lag1" in df.columns else 0.0,
+        "wml_lag1": float(df["wml_lag1"].iloc[-1]) if "wml_lag1" in df.columns else 0.0,
+        "liq_lag1": float(df["liq_lag1"].iloc[-1]) if "liq_lag1" in df.columns else 0.0,
+        "dow_mon": 1.0 if next_dt.day_of_week == 0 else 0.0,
+        "dow_tue": 1.0 if next_dt.day_of_week == 1 else 0.0,
+        "dow_thu": 1.0 if next_dt.day_of_week == 3 else 0.0,
+        "dow_fri": 1.0 if next_dt.day_of_week == 4 else 0.0,
     }
     return {c: float(row.get(c, 0.0)) for c in feature_cols}
 
@@ -429,9 +488,27 @@ def _run_causal_expanding_forecast(
         "output_causal",
         "own_lag1",
         "own_mom5",
+        "amihud_lag1",
+        "realized_vol_20d_lag1",
+        "smb_lag1",
+        "hml_lag1",
+        "wml_lag1",
+        "liq_lag1",
     ]
     if include_macro:
-        base_cols.extend(["d_vix_lag1", "d_bank_lag1", "d_usdinr", "d_brent", "d_us10y", "d_gold", "d_copper"])
+        base_cols.extend([
+            "d_vix_lag1",
+            "d_bank_lag1",
+            "d_usdinr",
+            "d_brent",
+            "d_us10y",
+            "d_us2y",
+            "d_usvix",
+            "d_dxy",
+            "d_gold",
+            "d_copper",
+            "d_epu_lag1m",
+        ])
 
     work = df.dropna(subset=["mkt_lag1", "own_lag1", "own_mom5"]).copy()
     if len(work) < 80:
@@ -467,8 +544,21 @@ def _run_causal_expanding_forecast(
 
     ols_preds = np.zeros(m)
     ridge_preds = np.zeros(m)
+    ct_preds = np.zeros(m)
     naive_mean_preds = np.zeros(m)
     alphas = np.logspace(-1, 4, 15)
+
+    # Campbell & Thompson (2008) theoretical sign priors for coefficient screening
+    ct_sign_priors: dict[str, int] = {
+        "mkt_lag1": 1,
+        "output_causal": 1,
+        "own_mom5": 1,
+        "news_causal": 1,
+        "amihud_lag1": 1,
+        "d_usvix": -1,
+        "d_vix_lag1": -1,
+        "d_epu_lag1m": -1,
+    }
 
     for k, idx in enumerate(range(init_end, n)):
         y_tr = y_all[:idx]
@@ -486,15 +576,28 @@ def _run_causal_expanding_forecast(
             sc = StandardScaler()
             X_tr_s = sc.fit_transform(X_tr)
             X_te_s = sc.transform(X_te)
-            # Refit RidgeCV every 5 days (or first day) for fast responsive walk-forward
             if k % 5 == 0 or k == 0:
                 rfit = RidgeCV(alphas=alphas).fit(X_tr_s, y_tr)
-            ridge_preds[k] = float(rfit.predict(X_te_s)[0])
+            raw_r = float(rfit.predict(X_te_s)[0])
+            ridge_preds[k] = raw_r
+
+            # Campbell & Thompson (2008): zero out wrong-signed slopes + non-negative equity-premium bound
+            coefs = np.copy(rfit.coef_)
+            for ci, cname in enumerate(cand_cols):
+                prior = ct_sign_priors.get(cname)
+                if prior == 1 and coefs[ci] < 0:
+                    coefs[ci] = 0.0
+                elif prior == -1 and coefs[ci] > 0:
+                    coefs[ci] = 0.0
+            ct_raw = float(rfit.intercept_ + np.dot(X_te_s[0], coefs))
+            ct_preds[k] = max(0.0, ct_raw)
         except Exception:
             ridge_preds[k] = naive_mean_preds[k]
+            ct_preds[k] = max(0.0, naive_mean_preds[k])
 
     ols_stats = evaluate_oos_predictions(y_eval, ols_preds, naive_mean_preds)
     ridge_stats = evaluate_oos_predictions(y_eval, ridge_preds, naive_mean_preds)
+    ct_stats = evaluate_oos_predictions(y_eval, ct_preds, naive_mean_preds)
     naive_mean_stats = evaluate_oos_predictions(y_eval, naive_mean_preds, naive_mean_preds)
     naive_zero_stats = evaluate_oos_predictions(y_eval, np.zeros(m), naive_mean_preds)
 
@@ -528,11 +631,24 @@ def _run_causal_expanding_forecast(
     next_row = build_next_session_causal_row(work, frames, inputs, outputs, cand_cols)
     x_next = np.array([[next_row[c] for c in cand_cols]])
     sc_full = StandardScaler()
-    ridge_full = RidgeCV(alphas=alphas).fit(sc_full.fit_transform(X_all), y_all)
-    next_ridge_bps = float(ridge_full.predict(sc_full.transform(x_next))[0] * 10000.0)
+    X_all_s = sc_full.fit_transform(X_all)
+    ridge_full = RidgeCV(alphas=alphas).fit(X_all_s, y_all)
+    x_next_s = sc_full.transform(x_next)
+    next_ridge_bps = float(ridge_full.predict(x_next_s)[0] * 10000.0)
+    coefs_full = np.copy(ridge_full.coef_)
+    for ci, cname in enumerate(cand_cols):
+        prior = ct_sign_priors.get(cname)
+        if prior == 1 and coefs_full[ci] < 0:
+            coefs_full[ci] = 0.0
+        elif prior == -1 and coefs_full[ci] > 0:
+            coefs_full[ci] = 0.0
+    next_ct_bps = float(max(0.0, ridge_full.intercept_ + np.dot(x_next_s[0], coefs_full)) * 10000.0)
+    max_abs_t = 0.0
     try:
-        ols_full = sm.OLS(y_all, sm.add_constant(X_all, has_constant="add")).fit()
+        ols_full = sm.OLS(y_all, sm.add_constant(X_all, has_constant="add")).fit(cov_type="HAC", cov_kwds={"maxlags": 5})
         next_ols_bps = float(np.dot(ols_full.params, np.concatenate([[1.0], x_next[0]])) * 10000.0)
+        if len(ols_full.tvalues) > 1:
+            max_abs_t = round(float(np.max(np.abs(ols_full.tvalues[1:]))), 3)
     except Exception:
         next_ols_bps = next_ridge_bps
 
@@ -548,12 +664,15 @@ def _run_causal_expanding_forecast(
         "feature_cols": cand_cols,
         "ols_oos": ols_stats,
         "ridge_oos": ridge_stats,
+        "ct_oos": ct_stats,
+        "max_abs_t": max_abs_t,
         "ols_80_20": evaluate_oos_predictions(y_eval[tail_slice], ols_preds[tail_slice], naive_mean_preds[tail_slice]),
         "ridge_80_20": evaluate_oos_predictions(y_eval[tail_slice], ridge_preds[tail_slice], naive_mean_preds[tail_slice]),
         "naive_zero_oos": naive_zero_stats,
         "naive_mean_oos": naive_mean_stats,
         "folds": folds,
         "next_day_ridge_bps": round(next_ridge_bps, 2),
+        "next_day_ct_bps": round(next_ct_bps, 2),
         "next_day_ols_bps": round(next_ols_bps, 2),
         "residual_distribution": {
             "std_bps": round(resid_std_bps, 1),
@@ -590,7 +709,7 @@ def run_capm_and_apt(
     # 2. Mode 1: Contemporaneous Supply-Chain + Pre-Open Foreign Macro Attribution
     candidate_cols = ["mkt_excess", "input_ret", "output_ret", "news_score"]
     if include_macro:
-        candidate_cols.extend(["d_vix", "d_usdinr", "d_brent", "d_bank_resid", "d_us10y", "d_gold", "d_copper"])
+        candidate_cols.extend(["d_vix", "d_usdinr", "d_brent", "d_bank_resid", "d_us10y", "d_us2y", "d_usvix", "d_dxy", "d_gold", "d_copper"])
     dow_cols = ["dow_mon", "dow_tue", "dow_thu", "dow_fri"]
     candidate_cols.extend(dow_cols)
 
@@ -607,8 +726,11 @@ def run_capm_and_apt(
         "d_vix": "Macro: India VIX Change (t)",
         "d_usdinr": "Macro: USD/INR Change (<t)",
         "d_brent": "Macro: Brent Crude (<t Overnight)",
-        "d_bank_resid": "Macro: Bank Credit Spread (t)",
-        "d_us10y": "Macro: US 10Y Yield (<t Overnight)",
+        "d_bank_resid": "Macro: Trailing Bank Credit Spread (t)",
+        "d_us10y": "Macro: US 10Y Yield Δ (bps, <t)",
+        "d_us2y": "Macro: US 2Y Yield Δ (bps, <t)",
+        "d_usvix": "Macro: CBOE US VIX (<t)",
+        "d_dxy": "Macro: DXY Dollar Index (<t)",
         "d_gold": "Macro: Gold (<t Overnight)",
         "d_copper": "Macro: Copper (<t Overnight)",
         "dow_mon": "Weekday: Monday (vs Wed)",
@@ -668,7 +790,7 @@ def run_capm_and_apt(
 
     weekday_stats = []
     for dow_idx, day_name in [(0, "Monday"), (1, "Tuesday"), (2, "Wednesday"), (3, "Thursday"), (4, "Friday")]:
-        sub = df.loc[df.index.dayofweek == dow_idx, "target_ret"]
+        sub = df.loc[df.index.day_of_week == dow_idx, "target_ret"]
         if len(sub) > 0:
             weekday_stats.append(
                 {
@@ -878,6 +1000,7 @@ def compute_individual_peer_betas(
                 "role": role,
                 "label": p.get("label", sym.split(".")[0]),
                 "weight": float(p.get("weight", 0.0) or 0.0),
+                "weight_basis": p.get("weight_basis", "Curated Benchmark Weight"),
                 "relationship": p.get("relationship", ""),
                 "partial_beta": round(p_beta, 4),
                 "t_stat": round(t_val, 2),
@@ -887,3 +1010,61 @@ def compute_individual_peer_betas(
             }
         )
     return rows
+
+
+def compute_size_matched_momentum_check(
+    df: pd.DataFrame,
+    returns_df: pd.DataFrame,
+    inputs: list[dict[str, Any]],
+    outputs: list[dict[str, Any]],
+    fundamentals: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare Cohen & Frazzini (2008) customer/supplier momentum across hand-set weights,
+    market-cap value weights, and size-matched peer baskets (arXiv 2301.11394)."""
+    cap_map = {str(f["ticker"]).upper(): float(f["market_cap_cr"]) for f in fundamentals if f.get("market_cap_cr")}
+    work = df.dropna(subset=["target_excess"]).copy()
+    if len(work) < 60:
+        return {"available": False, "reason": "Insufficient NSE trading days."}
+
+    def _eval_basket(peers: list[dict[str, Any]], weighting: str) -> dict[str, Any] | None:
+        valid = [p for p in peers if str(p.get("peer_ticker", "")).upper() in returns_df.columns]
+        if not valid:
+            return None
+        weighted_peers = []
+        for p in valid:
+            sym = str(p["peer_ticker"]).upper()
+            if weighting == "cap":
+                w = cap_map.get(sym, 100000.0)
+            elif weighting == "equal":
+                w = 1.0
+            else:
+                w = float(p.get("weight") or 0.1)
+            weighted_peers.append({**p, "weight": w})
+        b_series = build_weighted_basket(returns_df.reindex(work.index), weighted_peers, lag_nse_days=1)
+        if b_series.std() <= 1e-10:
+            return None
+        X = sm.add_constant(pd.DataFrame({"mkt_lag1": work["mkt_lag1"].fillna(0.0), "basket": b_series}), has_constant="add")
+        fit = sm.OLS(work["target_excess"], X).fit(cov_type="HAC", cov_kwds={"maxlags": 5})
+        return {
+            "beta": round(_safe_float(fit.params.get("basket")), 4),
+            "t_stat": round(_safe_float(fit.tvalues.get("basket")), 2),
+            "p_value": round(_safe_float(fit.pvalues.get("basket"), 1.0), 4),
+            "n_peers": len(weighted_peers),
+        }
+
+    all_out = outputs
+    all_in = inputs
+    caps_present = [cap_map[str(p["peer_ticker"]).upper()] for p in (all_in + all_out) if str(p["peer_ticker"]).upper() in cap_map]
+    med_cap = float(np.median(caps_present)) if caps_present else 250000.0
+    small_peers = [p for p in (all_in + all_out) if cap_map.get(str(p["peer_ticker"]).upper(), med_cap) <= med_cap]
+    large_peers = [p for p in (all_in + all_out) if cap_map.get(str(p["peer_ticker"]).upper(), med_cap) > med_cap]
+
+    return {
+        "available": True,
+        "output_hand_weighted": _eval_basket(all_out, "hand"),
+        "output_value_weighted": _eval_basket(all_out, "cap"),
+        "output_equal_weighted": _eval_basket(all_out, "equal"),
+        "input_hand_weighted": _eval_basket(all_in, "hand"),
+        "small_cap_peers": _eval_basket(small_peers, "equal"),
+        "large_cap_peers": _eval_basket(large_peers, "equal"),
+    }

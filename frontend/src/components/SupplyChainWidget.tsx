@@ -52,6 +52,7 @@ export default function SupplyChainWidget({
           weight: Number(d.weight) || 0.1,
           label: d.label || d.peer_ticker.split(".")[0],
           relationship: d.relationship || "",
+          weight_basis: d.weight_basis || "User Ind AS 108 / Custom",
         }))
       );
       setEditing(false);
@@ -126,11 +127,18 @@ export default function SupplyChainWidget({
           <span className="truncate max-w-[140px]" title={p.relationship}>
             {p.relationship}
           </span>
-          {p.corr_with_target !== null && p.corr_with_target !== undefined && (
-            <span className="font-mono text-slate-400 tabular-nums">
-              ρ={p.corr_with_target.toFixed(2)}
-            </span>
-          )}
+          <div className="flex items-center gap-1.5">
+            {p.weight_basis && (
+              <span className="rounded bg-[#131C2D] px-1 text-[9px] text-slate-400" title={p.weight_basis}>
+                {p.weight_basis.includes("Curated") ? "Bench Wt" : p.weight_basis.includes("Auto") ? "Proxy Wt" : "Custom Wt"}
+              </span>
+            )}
+            {p.corr_with_target !== null && p.corr_with_target !== undefined && (
+              <span className="font-mono text-slate-400 tabular-nums">
+                ρ={p.corr_with_target.toFixed(2)}
+              </span>
+            )}
+          </div>
         </div>
       </div>
     );

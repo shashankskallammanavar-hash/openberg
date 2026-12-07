@@ -4,6 +4,7 @@ import type {
   MacroContext,
   MacroMonthlyRow,
   MacroTapeItem,
+  ModelTrialRow,
   NewsItem,
   SearchResult,
   SimulationResponse,
@@ -71,7 +72,7 @@ export function getExportFactorPanelUrl(
 
 export async function updateSupplyChain(
   ticker: string,
-  links: { peer_ticker: string; role: "input" | "output"; weight: number; label: string; relationship: string }[]
+  links: { peer_ticker: string; role: "input" | "output"; weight: number; label: string; relationship: string; weight_basis?: string }[]
 ): Promise<{ inputs: SupplyChainPeer[]; outputs: SupplyChainPeer[] }> {
   const d = await req<{ supply_chain: { inputs: SupplyChainPeer[]; outputs: SupplyChainPeer[] } }>(
     `/api/supply-chain/${encodeURIComponent(ticker)}`,
@@ -97,9 +98,10 @@ export async function fetchFamaMacBeth(params: {
   period: string;
   rf: number;
   target: string;
+  live_only?: boolean;
 }): Promise<FamaMacBethResult> {
   return req<FamaMacBethResult>(
-    `/api/fama-macbeth?period=${params.period}&rf=${params.rf}&target=${encodeURIComponent(params.target)}`
+    `/api/fama-macbeth?period=${params.period}&rf=${params.rf}&target=${encodeURIComponent(params.target)}&live_only=${params.live_only ?? true}`
   );
 }
 
@@ -244,4 +246,42 @@ export async function uploadMacroCsv(
 
 export function getMacroTemplateCsvUrl(): string {
   return `${API_BASE}/api/macro-ledger/template-csv`;
+}
+
+export async function fetchTrials(ticker?: string): Promise<{
+  total_trials: number;
+  hlz_t_hurdle: number;
+  trials_clearing_3: number;
+  items: ModelTrialRow[];
+}> {
+  const qs = ticker ? `?ticker=${encodeURIComponent(ticker)}` : "";
+  return req(`/api/trials${qs}`);
+}
+
+export async function fetchFiiDiiLedger(): Promise<{ count: number; required_days: number; items: { date: string; fii_net_cr: number | null; dii_net_cr: number | null; source: string }[] }> {
+  return req("/api/fii-dii");
+}
+
+export async function uploadFiiDiiCsv(file: File): Promise<{ updated: number; count: number }> {
+  const fd = new FormData();
+  fd.append("file", file);
+  return req("/api/fii-dii/upload-csv", { method: "POST", body: fd });
+}
+
+export function getFiiDiiTemplateCsvUrl(): string {
+  return `${API_BASE}/api/fii-dii/template-csv`;
+}
+
+export async function fetchOisLedger(): Promise<{ count: number; items: { date: string; ois_3m: number | null; ois_1y: number | null; ois_5y: number | null; source: string }[] }> {
+  return req("/api/ois");
+}
+
+export async function uploadOisCsv(file: File): Promise<{ updated: number; count: number }> {
+  const fd = new FormData();
+  fd.append("file", file);
+  return req("/api/ois/upload-csv", { method: "POST", body: fd });
+}
+
+export function getOisTemplateCsvUrl(): string {
+  return `${API_BASE}/api/ois/template-csv`;
 }

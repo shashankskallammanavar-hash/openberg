@@ -173,6 +173,23 @@ export default function CommandBar({
                 <span>
                   IN CPI <strong className="text-rose-300">{macroContext.cpi_yoy_pct.toFixed(2)}%</strong>
                 </span>
+                {macroContext.iip_index !== null && macroContext.iip_index !== undefined && (
+                  <span>
+                    IIP{" "}
+                    <strong className="text-emerald-300">
+                      {macroContext.iip_index.toFixed(1)}
+                    </strong>
+                    <span className="text-[9px] text-slate-500"> ({macroContext.iip_source})</span>
+                  </span>
+                )}
+                {macroContext.epu_index !== null && macroContext.epu_index !== undefined && (
+                  <span>
+                    EPU{" "}
+                    <strong className="text-sky-300">
+                      {macroContext.epu_index.toFixed(0)}
+                    </strong>
+                  </span>
+                )}
               </div>
             )}
             <span className="hidden xl:inline text-slate-600">|</span>

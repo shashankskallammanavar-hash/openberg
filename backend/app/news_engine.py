@@ -89,9 +89,19 @@ _NEGATIVE_PHRASES: dict[str, float] = {
     "slump": -0.40,
     "plunge": -0.50,
     "crash": -0.55,
+    "flood": -0.45,
+    "fire": -0.45,
+    "plant shutdown": -0.55,
+    "shutdown": -0.45,
+    "cyclone": -0.45,
+    "port strike": -0.45,
+    "supply disruption": -0.50,
+    "force majeure": -0.50,
+    "factory halt": -0.55,
 }
 
 _EVENT_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("Disruption", ("flood", "fire", "plant shutdown", "shutdown", "cyclone", "earthquake", "port strike", "supply disruption", "force majeure", "factory halt", "lockout")),
     ("Merger", ("merger", "merge", "acquires", "acquisition", "buyout", "takeover", "demerger", "stake sale", "joint venture", "amalgamation")),
     ("Layoff", ("layoff", "layoffs", "job cut", "job cuts", "retrench", "downsizing", "workforce reduction", "furlough", "headcount cut", "strike")),
     ("Tax/Reg", ("tax demand", "gst", "income tax", "tax notice", "sebi", "rbi", "penalty", "antitrust", "cci", "regulatory", "show cause", "compliance")),

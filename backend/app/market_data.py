@@ -4,8 +4,11 @@ with parallel fetching and SQLite WAL caching."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
+import io
 from typing import Any
 
+import httpx
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -15,15 +18,22 @@ from . import db
 DEFAULT_BENCHMARK = "^NSEI"
 DEFAULT_INDIA_RF_ANNUAL = 0.067  # ~6.7% India 91D/364D T-Bill annualized proxy
 
+# Yield-level symbols quoted in % points; daily delta must be in basis points (diff * 100), not pct_change!
+YIELD_LEVEL_TICKERS: set[str] = {"^TNX", "^IRX", "DGS2"}
+
 MACRO_TICKERS: dict[str, str] = {
     "market": "^NSEI",
     "vix": "^INDIAVIX",
+    "usvix": "^VIX",
     "usdinr": "INR=X",
+    "dxy": "DX-Y.NYB",
     "brent": "BZ=F",
     "bank": "^NSEBANK",
     "us10y": "^TNX",
+    "us2y": "DGS2",
     "gold": "GC=F",
     "copper": "HG=F",
+    "midcap": "^NSEMDCP50",
 }
 
 
@@ -36,6 +46,8 @@ def is_nse_native(ticker: str) -> bool:
         "^CNXIT",
         "^INDIAVIX",
         "^BSESN",
+        "^NSEMDCP50",
+        "^CRSLDX",
     }
 
 
@@ -57,6 +69,36 @@ def fetch_ohlcv(
             df = df.set_index("date").sort_index()
             return df
     if snapshot_only:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+
+    # Daily FRED series support (e.g., DGS2 US 2-Year Treasury Yield)
+    if sym == "DGS2":
+        try:
+            url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2"
+            with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+                r = client.get(url, headers={"User-Agent": "OpenBergTerminal/1.0"})
+            if r.status_code == 200 and "<html" not in r.text[:200].lower():
+                rows_f = []
+                reader = csv.reader(io.StringIO(r.text))
+                next(reader, None)
+                cutoff = (pd.Timestamp.utcnow() - pd.Timedelta(days=365 * 6)).strftime("%Y-%m-%d")
+                for row in reader:
+                    if len(row) < 2 or not row[0] or row[1].strip() in ("", ".") or row[0] < cutoff:
+                        continue
+                    v = round(float(row[1]), 4)
+                    rows_f.append({"date": row[0].strip(), "open": v, "high": v, "low": v, "close": v, "volume": 0})
+                if rows_f:
+                    db.set_cached_prices(sym, period, {"rows": rows_f})
+                    df_f = pd.DataFrame(rows_f)
+                    df_f["date"] = pd.to_datetime(df_f["date"])
+                    return df_f.set_index("date").sort_index()
+        except Exception:
+            pass
+        stale = db.get_cached_prices(sym, period, max_age_seconds=86400 * 30)
+        if stale and stale.get("rows"):
+            df_f = pd.DataFrame(stale["rows"])
+            df_f["date"] = pd.to_datetime(df_f["date"])
+            return df_f.set_index("date").sort_index()
         return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
 
     try:
@@ -148,7 +190,11 @@ def build_return_matrix(
             continue
         s = df["close"].sort_index()
         s = s[~s.index.duplicated(keep="last")]
-        r = np.log(s / s.shift(1)) if use_log else s.pct_change()
+        if sym.upper() in YIELD_LEVEL_TICKERS:
+            # Yield series are quoted in % points (e.g. 5.02%); track daily move in basis points (diff * 100)
+            r = (s - s.shift(1)) * 100.0
+        else:
+            r = np.log(s / s.shift(1)) if use_log else s.pct_change()
         native_rets[sym] = r.dropna()
 
     if not native_rets:
@@ -191,6 +237,32 @@ def build_return_matrix(
             aligned[sym] = mapped
 
     return pd.DataFrame(aligned, index=nse_cal).dropna(how="all")
+
+
+def compute_amihud_and_vol(target_ohlcv: pd.DataFrame, nse_dates: pd.DatetimeIndex) -> pd.DataFrame:
+    """Compute strictly lagged (t-1) Amihud illiquidity & trailing 20D volatility."""
+    out = pd.DataFrame(index=nse_dates)
+    if target_ohlcv is None or target_ohlcv.empty or "close" not in target_ohlcv.columns:
+        out["amihud_lag1"] = 0.0
+        out["amihud_5d_avg"] = 0.0
+        out["realized_vol_20d_lag1"] = 0.0
+        return out
+
+    df = target_ohlcv.sort_index().reindex(nse_dates)
+    ret = df["close"].pct_change().abs()
+    vol = df["volume"].replace(0, np.nan) if "volume" in df.columns else pd.Series(np.nan, index=nse_dates)
+    turnover_cr = (df["close"] * vol) / 1e7  # INR Crores
+    amihud_raw = (ret / turnover_cr.replace(0, np.nan)).replace([np.inf, -np.inf], np.nan)
+    amihud_log = np.log1p(amihud_raw.fillna(0.0) * 1e4)
+
+    signed_ret = df["close"].pct_change()
+    rvol_20d = signed_ret.rolling(20, min_periods=10).std() * np.sqrt(252.0) * 100.0
+
+    # Lag strictly by 1 NSE trading day so values at row t are known prior to day t open
+    out["amihud_lag1"] = amihud_log.shift(1).fillna(0.0)
+    out["amihud_5d_avg"] = amihud_log.rolling(5, min_periods=1).mean().shift(1).fillna(0.0)
+    out["realized_vol_20d_lag1"] = rvol_20d.shift(1).bfill().fillna(20.0)
+    return out
 
 
 def _extract_stmt_value(df: pd.DataFrame, col: Any, candidates: tuple[str, ...]) -> float | None:

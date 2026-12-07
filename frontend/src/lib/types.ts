@@ -70,6 +70,7 @@ export interface SupplyChainPeer {
   label: string;
   relationship: string;
   source?: string;
+  weight_basis?: string;
   price?: number | null;
   chg_1d_pct?: number | null;
   chg_1m_pct?: number | null;
@@ -162,11 +163,14 @@ export interface CausalForecastResult {
   feature_cols?: string[];
   ols_oos?: OosMetrics;
   ridge_oos?: OosMetrics;
+  ct_oos?: OosMetrics;
   naive_zero_oos?: OosMetrics;
   naive_mean_oos?: OosMetrics;
   folds?: CausalForecastFold[];
   next_day_ridge_bps?: number;
+  next_day_ct_bps?: number;
   next_day_ols_bps?: number;
+  max_abs_t?: number;
   residual_distribution?: {
     std_bps: number;
     q10_bps: number;
@@ -407,9 +411,12 @@ export interface MacroMonthlyRow {
   yield_10y: number | null;
   cpi_yoy: number | null;
   indpro?: number | null;
+  epu?: number | null;
   repo_source: string;
   yield_source: string;
   cpi_source: string;
+  iip_source?: string;
+  epu_source?: string;
   updated_at?: string;
 }
 
@@ -424,9 +431,99 @@ export interface MacroContext {
   cpi_yoy_pct: number;
   cpi_change_pp: number;
   cpi_source: string;
+  iip_index?: number | null;
+  iip_month?: string;
+  iip_source?: string;
+  epu_index?: number | null;
+  epu_month?: string;
+  epu_source?: string;
   mpc_regime: string;
-  last_mpc?: { date: string; action: string; bps: number; repo: number };
+  last_mpc?: { date: string; action: string; bps: number; repo: number; source?: string };
+  mpc_count?: number;
+  fii_dii_days?: number;
+  fii_dii_latest?: { date: string; fii_net_cr: number | null; dii_net_cr: number | null; source: string } | null;
+  ois_days?: number;
   history?: MacroMonthlyRow[];
+}
+
+export interface MpcSurpriseResult {
+  available: boolean;
+  reason?: string;
+  source_mode?: string;
+  has_ois_csv?: boolean;
+  n_mpc_days?: number;
+  r2?: number | null;
+  target_beta_per_10bps?: number | null;
+  target_t_stat?: number | null;
+  target_p_value?: number | null;
+  path_beta_per_10bps?: number | null;
+  path_p_value?: number | null;
+  events?: {
+    date: string;
+    action: string;
+    policy_bps: number;
+    surprise_bps: number;
+    path_surprise_bps: number | null;
+    stock_excess_pct: number;
+    mkt_excess_pct: number;
+    source: string;
+  }[];
+}
+
+export interface SizeMatchedRow {
+  beta: number;
+  t_stat: number;
+  p_value: number;
+  n_peers: number;
+}
+
+export interface SizeMatchedCheck {
+  available: boolean;
+  reason?: string;
+  output_hand_weighted?: SizeMatchedRow;
+  output_value_weighted?: SizeMatchedRow;
+  output_equal_weighted?: SizeMatchedRow;
+  input_hand_weighted?: SizeMatchedRow;
+  small_cap_peers?: SizeMatchedRow;
+  large_cap_peers?: SizeMatchedRow;
+}
+
+export interface FiiDiiGrangerSide {
+  f_stat: number;
+  p_value: number;
+  significant_10pct: boolean;
+}
+
+export interface FiiDiiResult {
+  available: boolean;
+  n_days: number;
+  aligned_days: number;
+  required_days: number;
+  latest?: { date: string; fii_net_cr: number | null; dii_net_cr: number | null; source: string } | null;
+  reason?: string;
+  lag_order?: number;
+  fii_causes_ret?: FiiDiiGrangerSide;
+  ret_causes_fii?: FiiDiiGrangerSide;
+}
+
+export interface ModelTrialRow {
+  id: number;
+  ticker: string;
+  snapshot_id: string;
+  model_name: string;
+  max_abs_t: number;
+  cw_t: number;
+  oos_r2_zero: number;
+  n_features: number;
+  created_at: string;
+}
+
+export interface HlzAuditResult {
+  ticker_trials: number;
+  trial_count: number;
+  hlz_t_hurdle: number;
+  trials_clearing_3: number;
+  recent_trials: ModelTrialRow[];
 }
 
 export interface MacroAptResult {
@@ -442,6 +539,7 @@ export interface MacroAptResult {
   f_stat?: number;
   f_pvalue?: number;
   macro_joint_test?: { f_stat: number; p_value: number; significant: boolean };
+  mpc_surprise?: MpcSurpriseResult;
   profile_tags?: string[];
   coefficients?: {
     factor: string;
@@ -492,6 +590,7 @@ export interface TerminalBundle {
     inputs: SupplyChainPeer[];
     outputs: SupplyChainPeer[];
     individual_betas?: IndividualPeerBeta[];
+    size_matched_check?: SizeMatchedCheck;
     is_auto_default?: boolean;
     is_curated_preset?: boolean;
   };
@@ -510,12 +609,18 @@ export interface TerminalBundle {
     garch_x: GarchXResult;
     ml_shap: MlShapResult;
     backtest?: BacktestResult;
+    fii_dii?: FiiDiiResult;
+    hlz_audit?: HlzAuditResult;
   };
 }
 
 export interface FamaMacBethResult {
   available: boolean;
   reason?: string;
+  live_only?: boolean;
+  rolling_pass1_betas?: boolean;
+  skipped_benchmark?: number;
+  omitted_notes?: string[];
   n_firms?: number;
   n_months?: number;
   avg_monthly_r2?: number;

@@ -47,7 +47,7 @@ def run_ml_and_shap(
     attr_df["dow_thu"] = df["dow_thu"]
     attr_df["dow_fri"] = df["dow_fri"]
     if include_macro:
-        for mc in ("d_vix", "d_usdinr", "d_brent", "d_bank_resid", "d_us10y", "d_gold", "d_copper"):
+        for mc in ("d_vix", "d_usdinr", "d_brent", "d_bank_resid", "d_us10y", "d_us2y", "d_usvix", "d_dxy", "d_gold", "d_copper"):
             if mc in df.columns:
                 attr_df[mc] = df[mc]
 
@@ -67,8 +67,11 @@ def run_ml_and_shap(
         "d_vix": "India VIX Change (t)",
         "d_usdinr": "USD/INR Change (<t)",
         "d_brent": "Brent Crude (<t)",
-        "d_bank_resid": "Bank Credit Spread (t)",
-        "d_us10y": "US 10Y Yield (<t)",
+        "d_bank_resid": "Trailing Bank Credit Spread (t)",
+        "d_us10y": "US 10Y Yield Δ (bps, <t)",
+        "d_us2y": "US 2Y Yield Δ (bps, <t)",
+        "d_usvix": "CBOE US VIX (<t)",
+        "d_dxy": "DXY Dollar Index (<t)",
         "d_gold": "Gold (<t)",
         "d_copper": "Copper (<t)",
     }
@@ -117,9 +120,33 @@ def run_ml_and_shap(
 
     # --- MODE 2: Strictly Causal t-1 -> t Expanding Walk-Forward Forecast ---
     causal_work = df.dropna(subset=["mkt_lag1", "own_lag1", "own_mom5"]).copy()
-    causal_cols = ["mkt_lag1", "input_causal", "output_causal", "own_lag1", "own_mom5"]
+    causal_cols = [
+        "mkt_lag1",
+        "input_causal",
+        "output_causal",
+        "own_lag1",
+        "own_mom5",
+        "amihud_lag1",
+        "realized_vol_20d_lag1",
+        "smb_lag1",
+        "hml_lag1",
+        "wml_lag1",
+        "liq_lag1",
+    ]
     if include_macro:
-        causal_cols.extend(["d_vix_lag1", "d_bank_lag1", "d_usdinr", "d_brent", "d_us10y", "d_gold", "d_copper"])
+        causal_cols.extend([
+            "d_vix_lag1",
+            "d_bank_lag1",
+            "d_usdinr",
+            "d_brent",
+            "d_us10y",
+            "d_us2y",
+            "d_usvix",
+            "d_dxy",
+            "d_gold",
+            "d_copper",
+            "d_epu_lag1m",
+        ])
 
     init_end = max(60, int(len(causal_work) * 0.65))
     train_news_days = int((causal_work["news_raw"].iloc[:init_end].abs() > 0).sum()) if "news_raw" in causal_work.columns else 0
@@ -136,14 +163,24 @@ def run_ml_and_shap(
         "output_causal": "Output Basket (Pre-Open Lag)",
         "own_lag1": "Own Return (t-1)",
         "own_mom5": "Own 5D Mean (t-5..t-1)",
+        "amihud_lag1": "Amihud Illiquidity (t-1)",
+        "realized_vol_20d_lag1": "20D Realized Vol (t-1)",
+        "smb_lag1": "India Size Factor SMB (t-1)",
+        "hml_lag1": "India Value Factor HML (t-1)",
+        "wml_lag1": "India Momentum WML (t-1)",
+        "liq_lag1": "India Illiquidity LIQ (t-1)",
         "news_causal": "News Sentiment (<= t-1)",
         "d_vix_lag1": "India VIX (t-1)",
-        "d_bank_lag1": "Bank Credit Spread (t-1)",
+        "d_bank_lag1": "Trailing Bank Spread (t-1)",
         "d_usdinr": "USD/INR (<t)",
         "d_brent": "Brent Crude (<t)",
-        "d_us10y": "US 10Y (<t)",
+        "d_us10y": "US 10Y Δ (bps, <t)",
+        "d_us2y": "US 2Y Δ (bps, <t)",
+        "d_usvix": "CBOE US VIX (<t)",
+        "d_dxy": "DXY Dollar Index (<t)",
         "d_gold": "Gold (<t)",
         "d_copper": "Copper (<t)",
+        "d_epu_lag1m": "India EPU Δ (t-1M)",
         "dow_mon": "Next Day: Mon",
         "dow_tue": "Next Day: Tue",
         "dow_thu": "Next Day: Thu",

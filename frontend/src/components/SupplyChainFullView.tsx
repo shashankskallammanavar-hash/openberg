@@ -48,6 +48,7 @@ export default function SupplyChainFullView({
           weight: Number(d.weight) || 0.1,
           label: d.label || d.peer_ticker.split(".")[0],
           relationship: d.relationship || "",
+          weight_basis: d.weight_basis || "User Ind AS 108 / Custom",
         }))
       );
       setEditing(false);
@@ -94,7 +95,14 @@ export default function SupplyChainFullView({
             Wt {(p.weight * 100).toFixed(0)}%
           </span>
         </div>
-        <p className="mt-1 text-[11px] text-slate-400">{p.relationship}</p>
+        <div className="mt-1 flex items-center justify-between gap-2 text-[11px]">
+          <p className="text-slate-400">{p.relationship}</p>
+          {p.weight_basis && (
+            <span className="shrink-0 rounded border border-[#243248] bg-[#0B111B] px-1.5 py-0.5 text-[9px] text-slate-400">
+              {p.weight_basis}
+            </span>
+          )}
+        </div>
         <div className="mt-2 grid grid-cols-4 gap-2 border-t border-[#1A2538] pt-2 text-[11px] tabular-nums">
           <div>
             <div className="text-[9px] text-slate-500">PRICE</div>

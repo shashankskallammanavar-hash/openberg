@@ -94,7 +94,25 @@ def run_oos_backtest(
     lag_df["dow_tue"] = df["dow_tue"]
     lag_df["dow_thu"] = df["dow_thu"]
     lag_df["dow_fri"] = df["dow_fri"]
-    for mc in ("d_vix_lag1", "d_bank_lag1", "d_usdinr", "d_brent", "d_us10y", "d_gold", "d_copper"):
+    for mc in (
+        "amihud_lag1",
+        "realized_vol_20d_lag1",
+        "smb_lag1",
+        "hml_lag1",
+        "wml_lag1",
+        "liq_lag1",
+        "d_vix_lag1",
+        "d_bank_lag1",
+        "d_usdinr",
+        "d_brent",
+        "d_us10y",
+        "d_us2y",
+        "d_usvix",
+        "d_dxy",
+        "d_gold",
+        "d_copper",
+        "d_epu_lag1m",
+    ):
         if mc in df.columns:
             lag_df[mc] = df[mc].fillna(0.0)
 

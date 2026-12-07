@@ -5,15 +5,18 @@ description: Financial modeling standards, econometric guardrails, and React/Nex
 # OpenBerg Terminal Project Rules
 
 ## Financial Modeling & UX Expectations
-- **Multi-Model Ensembles**: Treat CAPM and APT as baselines, not limits. Pair them with complementary models suited to mixed-frequency corporate data: Production-Network VAR (lead-lag supply chain), Fama-MacBeth two-pass cross-sectional pricing, Event-Study CAR + GJR-GARCH-X, and XGBoost + TreeSHAP.
-- **Decision Synthesis**: Always surface an explicit model-grounded investment verdict (`BULLISH` / `NEUTRAL` / `BEARISH` with confidence, multi-pillar breakdown, actionable timing/risk playbook, and a clear non-advisory disclaimer).
-- **Transparent Data Provenance**: Never disguise benchmark or synthetic estimates as filings. Keep explicit `Live Filing`, `Benchmark Estimate`, and `User CSV` provenance badges intact.
+- **Two-Mode Separation:** Explicitly isolate **Mode 1: Explain Today** (contemporaneous `t` factor attribution, clearly marked non-predictive) from **Mode 2: Forecast Tomorrow** (strictly causal `t-1 -> t` expanding walk-forward forecasts benchmarked against Zero Excess Return & Expanding Mean with Clark–West nested tests).
+- **Verdict & Calibration:** Directional verdicts (`CAUSAL TILT: CONSTRUCTIVE`, `CAUSAL TILT: CAUTIOUS`, or `NEUTRAL / NO CAUSAL EDGE`) may only come from Mode 2 causal `t-1 -> t` forecasts. Report point forecasts (bps), empirical 80%/95% OOS residual error bands, and confidence calibrated strictly on OOS directional accuracy vs majority-class base rate + Clark–West significance. Keep volatility in risk sizing and static benchmark traits / ratios out of directional timing.
+- **Multiple-Testing Audit:** Log evaluated model specifications to SQLite (`model_trials`) and benchmark against the Harvey, Liu & Zhu (2016) `|t| >= 3.0` hurdle alongside Campbell & Thompson (2008) sign-restricted forecasts.
+- **Transparent Data Provenance:** Preserve explicit `Live Filing`, `Benchmark Estimate`, `User CSV`, `MoSPI Live`, `FRED Live`, `RBI MPC Verified`, and `RBI RSS Live` provenance tags intact.
 
 ## Econometric Guardrails
-- **OOS Sparse-News Guard**: Live RSS/Yahoo news predominantly populates the trailing 1–3 months. Exclude `news` regressors from 80/20 walk-forward OOS training splits when the training window has `< 8` non-zero news days so OLS and `StandardScaler` + Ridge do not extrapolate wildly out-of-sample.
-- **Unconditional Intercept Alpha**: When including weekday dummy variables (`Mon`, `Tue`, `Thu`, `Fri` with `Wed` omitted), compute annualized Jensen's alpha from the weighted average intercept `const + sum(beta_d * mean(D_d))`, not `const * 252` alone.
-- **No Duplicate Macro Regressors**: Omit macro APT controls (`BZ=F`, `INR=X`) if that exact ticker is already included in the stock's supply-chain inputs or outputs.
+- **Calendar & Clock Alignment:** Index daily returns strictly on the NSE trading calendar (`^NSEI`), dropping non-NSE holidays without synthetic `0%` rows. Map cross-border feeds (`BZ=F`, `ALI=F`, `GC=F`, `HG=F`, `^TNX`, `DGS2`, `^VIX`, `DX-Y.NYB`, `INR=X`, US equities) exclusively to settled bars strictly prior to NSE day `t` (`f_dt < t`). Shift headlines timestamped `>= 15:30 IST` or lacking intraday timestamps `+1` calendar day before snapping.
+- **Rate Units & Trailing Residuals:** Express yield-level series (`^TNX`, `DGS2`) as daily basis-point differences (`(y_t - y_{t-1}) * 100`), never percentage returns. Construct `d_bank_resid` from a trailing/expanding OLS window rather than full-sample residuals. Use official MoSPI India IIP (`api.mospi.gov.in`) instead of US `INDPRO`.
+- **OOS Sparse-News Guard:** Exclude `news` regressors from OOS splits when the initial training window has `< 8` non-zero news days.
+- **Unconditional Intercept Alpha & True t-stat:** Compute annualized APT alpha from the weekday-mean-weighted intercept and linear-combination HAC standard error; always display `alpha`'s own `t-stat`, never `beta_t_stat`.
+- **No Duplicate Macro Regressors:** Omit macro APT controls (`BZ=F`, `INR=X`) if already in the stock's supply-chain links.
 
 ## Frontend & Tooling
-- **React 19 Effects**: Never call `setState` synchronously inside `useEffect` (triggers `react-hooks/set-state-in-effect` ESLint errors). Update state inside async `.then(...)` callbacks, derive flags from existing state, or reset child state with React `key` props.
-- **PowerShell Node Commands**: Use `npm.cmd` and `npx.cmd` instead of `npm`/`npx` when running in Windows PowerShell (`npm.ps1` is blocked by execution policy).
+- **React 19 Effects:** Never call `setState` synchronously inside `useEffect`; update state in async callbacks, derive flags, or reset child state via React `key`.
+- **PowerShell Node Commands:** Always use `npm.cmd` and `npx.cmd` in Windows PowerShell.

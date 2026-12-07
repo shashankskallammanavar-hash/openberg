@@ -6,13 +6,17 @@ import type { FundamentalData, MacroMonthlyRow } from "@/lib/types";
 import {
   fetchMacroLedger,
   fetchUniverse,
+  getFiiDiiTemplateCsvUrl,
   getMacroTemplateCsvUrl,
+  getOisTemplateCsvUrl,
   getUniverseTemplateCsvUrl,
   refreshMacroFred,
   refreshUniverseLive,
   updateFundamental,
   updateMacroMonth,
+  uploadFiiDiiCsv,
   uploadMacroCsv,
+  uploadOisCsv,
   uploadUniverseCsv,
 } from "@/lib/api";
 
@@ -21,12 +25,15 @@ interface UniverseDataViewProps {
   onDataUpdated: () => void;
 }
 
-function sourcePill(src: string) {
-  if (src === "Live Filing" || src === "FRED Live") {
+function sourcePill(src?: string) {
+  if (src === "Live Filing" || src === "FRED Live" || src === "MoSPI Live" || src === "NSE Live") {
     return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
   }
   if (src === "User CSV") {
     return "border-sky-500/40 bg-sky-500/15 text-sky-300";
+  }
+  if (src === "Unpublished") {
+    return "border-slate-600/40 bg-slate-700/20 text-slate-400";
   }
   return "border-amber-500/40 bg-amber-500/15 text-amber-300";
 }
@@ -47,6 +54,7 @@ export default function UniverseDataView({
 
   // Macro monthly ledger state
   const [macroRows, setMacroRows] = useState<MacroMonthlyRow[]>([]);
+  const [macroCtx, setMacroCtx] = useState<{ fii_dii_days?: number; ois_days?: number; fii_dii_latest?: { date: string; fii_net_cr: number | null; dii_net_cr: number | null; source: string } | null }>({});
   const [editingMonth, setEditingMonth] = useState<string | null>(null);
   const [editRepo, setEditRepo] = useState("");
   const [editY10, setEditY10] = useState("");
@@ -63,6 +71,7 @@ export default function UniverseDataView({
   const loadMacro = async () => {
     const res = await fetchMacroLedger();
     setMacroRows(res.items);
+    setMacroCtx(res.context);
   };
 
   useEffect(() => {
@@ -71,7 +80,10 @@ export default function UniverseDataView({
       if (!cancelled) setRows(items);
     });
     fetchMacroLedger().then((res) => {
-      if (!cancelled) setMacroRows(res.items);
+      if (!cancelled) {
+        setMacroRows(res.items);
+        setMacroCtx(res.context);
+      }
     });
     return () => {
       cancelled = true;
@@ -161,12 +173,41 @@ export default function UniverseDataView({
 
   const handleRefreshFred = async () => {
     setBusy(true);
-    setMsg("Syncing live FRED feeds (India Policy Rate, 10Y G-Sec Yield, CPI, INDPRO)...");
+    setMsg("Syncing live feeds (RBI 10Y G-Sec, CPI, MoSPI India IIP, India EPU, NSE FII/DII)...");
     try {
       const res = await refreshMacroFred();
       setMacroRows(res.items);
+      setMacroCtx(res.context);
       onDataUpdated();
-      setMsg("FRED live series synced (existing User CSV overrides preserved).");
+      setMsg("Live macro feeds synced (MoSPI India IIP + FRED EPU + NSE FII/DII preserved alongside User CSVs).");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadFiiDiiCsv = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    setBusy(true);
+    try {
+      const res = await uploadFiiDiiCsv(f);
+      await loadMacro();
+      onDataUpdated();
+      setMsg(`Imported ${res.updated} daily FII/DII flow rows (ledger total: ${res.count} days).`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadOisCsv = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    setBusy(true);
+    try {
+      const res = await uploadOisCsv(f);
+      await loadMacro();
+      onDataUpdated();
+      setMsg(`Imported ${res.updated} daily MIBOR OIS curve rows (ledger total: ${res.count} days).`);
     } finally {
       setBusy(false);
     }
@@ -411,22 +452,66 @@ export default function UniverseDataView({
           </table>
         </div>
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-[#1C273A] bg-[#0B111B]">
-          <div className="border-b border-[#1C273A] px-4 py-2.5 text-xs text-slate-400">
-            <Landmark className="inline h-3.5 w-3.5 mr-1.5 text-amber-400" />
-            Feeds Monthly Chen-Roll-Ross Macro-APT and Dynamic Rf(t). Combines FRED Live (<span className="text-emerald-300">INDIRLTLT01STM</span>, <span className="text-emerald-300">CPALTT01INM659N</span>) with verified RBI MPC & MoSPI 2025-2026 benchmarks.
+        <div className="space-y-4">
+          {/* FII/DII & MIBOR OIS Historical CSV Importers */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-semibold text-amber-300">NSE DAILY FII / DII FLOW LEDGER ({macroCtx.fii_dii_days ?? 0}/60 DAYS)</div>
+                <div className="text-[10px] text-slate-400">
+                  {macroCtx.fii_dii_latest
+                    ? `Latest ${macroCtx.fii_dii_latest.date}: FII ₹${macroCtx.fii_dii_latest.fii_net_cr?.toLocaleString("en-IN") ?? "--"}Cr · DII ₹${macroCtx.fii_dii_latest.dii_net_cr?.toLocaleString("en-IN") ?? "--"}Cr`
+                    : "Auto-captures today on sync; upload historical CSV for >=60d Granger causality."}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <a href={getFiiDiiTemplateCsvUrl()} className="rounded border border-[#26344C] bg-[#101827] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white">
+                  FII/DII TEMPLATE
+                </a>
+                <label className="cursor-pointer rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] text-sky-300 hover:bg-sky-500/25">
+                  UPLOAD FII/DII CSV
+                  <input type="file" accept=".csv" className="hidden" onChange={handleUploadFiiDiiCsv} />
+                </label>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-semibold text-emerald-300">MIBOR OIS SWAP CURVE ({macroCtx.ois_days ?? 0} DAYS)</div>
+                <div className="text-[10px] text-slate-400">
+                  Feeds RBI WP 03/2024 Target & Path MPC Surprises (defaults to ^NSEBANK proxy when empty).
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <a href={getOisTemplateCsvUrl()} className="rounded border border-[#26344C] bg-[#101827] px-2.5 py-1 text-[11px] text-slate-300 hover:text-white">
+                  OIS TEMPLATE
+                </a>
+                <label className="cursor-pointer rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/25">
+                  UPLOAD OIS CSV
+                  <input type="file" accept=".csv" className="hidden" onChange={handleUploadOisCsv} />
+                </label>
+              </div>
+            </div>
           </div>
-          <table className="w-full text-left text-xs tabular-nums">
-            <thead>
-              <tr className="border-b border-[#1C273A] bg-[#080D16] text-[11px] text-slate-400">
-                <th className="px-3 py-2.5">MONTH</th>
-                <th className="px-3 py-2.5 text-right">RBI REPO (%)</th>
-                <th className="px-3 py-2.5 text-right">INDIA 10Y G-SEC (%)</th>
-                <th className="px-3 py-2.5 text-right">TERM SPREAD (%)</th>
-                <th className="px-3 py-2.5 text-right">INDIA CPI YoY (%)</th>
-                <th className="px-3 py-2.5 text-center">EDIT</th>
-              </tr>
-            </thead>
+
+          <div className="overflow-x-auto rounded-lg border border-[#1C273A] bg-[#0B111B]">
+            <div className="border-b border-[#1C273A] px-4 py-2.5 text-xs text-slate-400">
+              <Landmark className="inline h-3.5 w-3.5 mr-1.5 text-amber-400" />
+              Feeds Monthly Chen-Roll-Ross Macro-APT and Dynamic Rf(t). Combines <span className="text-emerald-300">MoSPI India IIP</span>, FRED <span className="text-emerald-300">INDEPUINDXM</span> & <span className="text-emerald-300">INDIRLTLT01STM</span>, and RBI MPC dates.
+            </div>
+            <table className="w-full text-left text-xs tabular-nums">
+              <thead>
+                <tr className="border-b border-[#1C273A] bg-[#080D16] text-[11px] text-slate-400">
+                  <th className="px-3 py-2.5">MONTH</th>
+                  <th className="px-3 py-2.5 text-right">RBI REPO (%)</th>
+                  <th className="px-3 py-2.5 text-right">INDIA 10Y G-SEC (%)</th>
+                  <th className="px-3 py-2.5 text-right">SPREAD (%)</th>
+                  <th className="px-3 py-2.5 text-right">CPI YoY (%)</th>
+                  <th className="px-3 py-2.5 text-right">MoSPI IIP</th>
+                  <th className="px-3 py-2.5 text-right">INDIA EPU</th>
+                  <th className="px-3 py-2.5 text-center">EDIT</th>
+                </tr>
+              </thead>
             <tbody className="divide-y divide-[#141D2D]">
               {macroRows.map((m) => {
                 const isEd = editingMonth === m.month;
@@ -500,6 +585,24 @@ export default function UniverseDataView({
                       )}
                     </td>
 
+                    <td className="px-3 py-2 text-right">
+                      <div className="flex flex-col items-end">
+                        <span>{m.indpro !== null && m.indpro !== undefined ? m.indpro.toFixed(1) : "--"}</span>
+                        <span className={`mt-0.5 rounded border px-1 text-[9px] ${sourcePill(m.iip_source)}`}>
+                          {m.iip_source ?? "Unpublished"}
+                        </span>
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-2 text-right">
+                      <div className="flex flex-col items-end">
+                        <span>{m.epu !== null && m.epu !== undefined ? m.epu.toFixed(1) : "--"}</span>
+                        <span className={`mt-0.5 rounded border px-1 text-[9px] ${sourcePill(m.epu_source)}`}>
+                          {m.epu_source ?? "Unpublished"}
+                        </span>
+                      </div>
+                    </td>
+
                     <td className="px-3 py-2 text-center">
                       {isEd ? (
                         <div className="flex items-center justify-center gap-1">
@@ -530,6 +633,7 @@ export default function UniverseDataView({
               })}
             </tbody>
           </table>
+          </div>
         </div>
       )}
     </div>

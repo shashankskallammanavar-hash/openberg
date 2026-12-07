@@ -157,7 +157,7 @@ def seed_initial_data() -> None:
         if not existing_links:
             db.replace_supply_chain(
                 target,
-                [{**lnk, "source": "Preset"} for lnk in links],
+                [{**lnk, "source": "Preset", "weight_basis": "Curated Benchmark Weight"} for lnk in links],
             )
         elif all(x.get("source") == "Preset" for x in existing_links):
             existing_peers = {(x["role"], x["peer_ticker"]) for x in existing_links}
@@ -165,7 +165,7 @@ def seed_initial_data() -> None:
             if existing_peers != preset_peers:
                 db.replace_supply_chain(
                     target,
-                    [{**lnk, "source": "Preset"} for lnk in links],
+                    [{**lnk, "source": "Preset", "weight_basis": "Curated Benchmark Weight"} for lnk in links],
                 )
 
 

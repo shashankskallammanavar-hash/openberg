@@ -92,6 +92,7 @@ def run_event_study(
         "Layoff": [],
         "Earnings": [],
         "Tax/Reg": [],
+        "Disruption": [],
         "RBI MPC": [],
     }
     if mpc_events:

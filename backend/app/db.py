@@ -91,13 +91,56 @@ def init_db() -> None:
                 yield_10y REAL,
                 cpi_yoy REAL,
                 indpro REAL,
+                epu REAL,
                 repo_source TEXT NOT NULL DEFAULT 'RBI/MoSPI Benchmark',
                 yield_source TEXT NOT NULL DEFAULT 'FRED Live',
                 cpi_source TEXT NOT NULL DEFAULT 'FRED Live',
+                iip_source TEXT NOT NULL DEFAULT 'MoSPI Live',
+                epu_source TEXT NOT NULL DEFAULT 'FRED Live',
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS fii_dii_daily (
+                date TEXT PRIMARY KEY,
+                fii_net_cr REAL,
+                dii_net_cr REAL,
+                source TEXT NOT NULL DEFAULT 'NSE Live',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ois_daily (
+                date TEXT PRIMARY KEY,
+                ois_3m REAL,
+                ois_1y REAL,
+                ois_5y REAL,
+                source TEXT NOT NULL DEFAULT 'User CSV',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS model_trials (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticker TEXT NOT NULL,
+                snapshot_id TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                max_abs_t REAL,
+                cw_t REAL,
+                oos_r2_zero REAL,
+                n_features INTEGER,
+                created_at TEXT NOT NULL
             );
             """
         )
+        # Safe additive schema migrations for existing SQLite databases
+        sc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(supply_chains)").fetchall()}
+        if "weight_basis" not in sc_cols:
+            conn.execute("ALTER TABLE supply_chains ADD COLUMN weight_basis TEXT NOT NULL DEFAULT 'Curated Benchmark Weight'")
+        mm_cols = {r["name"] for r in conn.execute("PRAGMA table_info(macro_monthly)").fetchall()}
+        if "epu" not in mm_cols:
+            conn.execute("ALTER TABLE macro_monthly ADD COLUMN epu REAL")
+        if "iip_source" not in mm_cols:
+            conn.execute("ALTER TABLE macro_monthly ADD COLUMN iip_source TEXT NOT NULL DEFAULT 'MoSPI Live'")
+        if "epu_source" not in mm_cols:
+            conn.execute("ALTER TABLE macro_monthly ADD COLUMN epu_source TEXT NOT NULL DEFAULT 'FRED Live'")
 
 
 @contextmanager
@@ -263,13 +306,14 @@ def replace_supply_chain(target_ticker: str, links: list[dict[str, Any]]) -> Non
         for link in links:
             conn.execute(
                 """
-                INSERT INTO supply_chains (target_ticker, peer_ticker, role, weight, label, relationship, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO supply_chains (target_ticker, peer_ticker, role, weight, label, relationship, source, weight_basis)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(target_ticker, peer_ticker, role) DO UPDATE SET
                     weight = excluded.weight,
                     label = excluded.label,
                     relationship = excluded.relationship,
-                    source = excluded.source
+                    source = excluded.source,
+                    weight_basis = excluded.weight_basis
                 """,
                 (
                     t,
@@ -279,6 +323,7 @@ def replace_supply_chain(target_ticker: str, links: list[dict[str, Any]]) -> Non
                     link.get("label", link["peer_ticker"].upper()),
                     link.get("relationship", ""),
                     link.get("source", "User"),
+                    link.get("weight_basis", "Curated Benchmark Weight"),
                 ),
             )
 
@@ -380,9 +425,9 @@ def upsert_macro_monthly(record: dict[str, Any], overwrite_user_csv: bool = Fals
             conn.execute(
                 """
                 INSERT INTO macro_monthly (
-                    month, repo_rate, yield_10y, cpi_yoy, indpro,
-                    repo_source, yield_source, cpi_source, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    month, repo_rate, yield_10y, cpi_yoy, indpro, epu,
+                    repo_source, yield_source, cpi_source, iip_source, epu_source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     m,
@@ -390,14 +435,20 @@ def upsert_macro_monthly(record: dict[str, Any], overwrite_user_csv: bool = Fals
                     rec.get("yield_10y"),
                     rec.get("cpi_yoy"),
                     rec.get("indpro"),
+                    rec.get("epu"),
                     rec.get("repo_source", "RBI/MoSPI Benchmark"),
                     rec.get("yield_source", "FRED Live"),
                     rec.get("cpi_source", "RBI/MoSPI Benchmark"),
+                    rec.get("iip_source", "MoSPI Live"),
+                    rec.get("epu_source", "FRED Live"),
                     utc_now_iso(),
                 ),
             )
         else:
-            allowed = ("repo_rate", "yield_10y", "cpi_yoy", "indpro", "repo_source", "yield_source", "cpi_source")
+            allowed = (
+                "repo_rate", "yield_10y", "cpi_yoy", "indpro", "epu",
+                "repo_source", "yield_source", "cpi_source", "iip_source", "epu_source",
+            )
             updates = []
             vals: list[Any] = []
             for col in allowed:
@@ -412,3 +463,103 @@ def upsert_macro_monthly(record: dict[str, Any], overwrite_user_csv: bool = Fals
                     f"UPDATE macro_monthly SET {', '.join(updates)} WHERE month = ?",
                     vals,
                 )
+
+
+def upsert_fii_dii(rows: list[dict[str, Any]]) -> int:
+    count = 0
+    with get_conn() as conn:
+        for r in rows:
+            dt = str(r.get("date") or "")[:10]
+            if len(dt) != 10:
+                continue
+            conn.execute(
+                """
+                INSERT INTO fii_dii_daily (date, fii_net_cr, dii_net_cr, source, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(date) DO UPDATE SET
+                    fii_net_cr = COALESCE(excluded.fii_net_cr, fii_dii_daily.fii_net_cr),
+                    dii_net_cr = COALESCE(excluded.dii_net_cr, fii_dii_daily.dii_net_cr),
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                (dt, r.get("fii_net_cr"), r.get("dii_net_cr"), r.get("source", "NSE Live"), utc_now_iso()),
+            )
+            count += 1
+    return count
+
+
+def list_fii_dii() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM fii_dii_daily ORDER BY date ASC").fetchall()
+        return [dict(r) for r in rows]
+
+
+def upsert_ois(rows: list[dict[str, Any]]) -> int:
+    count = 0
+    with get_conn() as conn:
+        for r in rows:
+            dt = str(r.get("date") or "")[:10]
+            if len(dt) != 10:
+                continue
+            conn.execute(
+                """
+                INSERT INTO ois_daily (date, ois_3m, ois_1y, ois_5y, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(date) DO UPDATE SET
+                    ois_3m = COALESCE(excluded.ois_3m, ois_daily.ois_3m),
+                    ois_1y = COALESCE(excluded.ois_1y, ois_daily.ois_1y),
+                    ois_5y = COALESCE(excluded.ois_5y, ois_daily.ois_5y),
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                (dt, r.get("ois_3m"), r.get("ois_1y"), r.get("ois_5y"), r.get("source", "User CSV"), utc_now_iso()),
+            )
+            count += 1
+    return count
+
+
+def list_ois() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM ois_daily ORDER BY date ASC").fetchall()
+        return [dict(r) for r in rows]
+
+
+def log_model_trial(
+    ticker: str,
+    snapshot_id: str,
+    model_name: str,
+    max_abs_t: float,
+    cw_t: float,
+    oos_r2_zero: float,
+    n_features: int,
+) -> None:
+    """Persist evaluated model specification to audit multiple-testing trials (Harvey, Liu & Zhu 2016)."""
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT id FROM model_trials WHERE ticker = ? AND snapshot_id = ? AND model_name = ?",
+            (ticker.upper(), snapshot_id, model_name),
+        ).fetchone()
+        if existing:
+            return
+        conn.execute(
+            """
+            INSERT INTO model_trials (ticker, snapshot_id, model_name, max_abs_t, cw_t, oos_r2_zero, n_features, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ticker.upper(), snapshot_id, model_name, float(max_abs_t), float(cw_t), float(oos_r2_zero), int(n_features), utc_now_iso()),
+        )
+
+
+def list_model_trials(ticker: str | None = None, limit: int = 120) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        if ticker:
+            rows = conn.execute(
+                "SELECT * FROM model_trials WHERE ticker = ? ORDER BY id DESC LIMIT ?",
+                (ticker.upper(), limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM model_trials ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
