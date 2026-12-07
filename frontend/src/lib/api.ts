@@ -48,11 +48,25 @@ export async function fetchTerminalBundle(params: {
   rf: number;
   includeMacro: boolean;
   refresh?: boolean;
+  snapshotOnly?: boolean;
 }): Promise<TerminalBundle> {
-  const { ticker, period, rf, includeMacro, refresh = false } = params;
+  const { ticker, period, rf, includeMacro, refresh = false, snapshotOnly = false } = params;
   return req<TerminalBundle>(
-    `/api/terminal/${encodeURIComponent(ticker)}?period=${period}&rf=${rf}&include_macro=${includeMacro}&refresh=${refresh}`
+    `/api/terminal/${encodeURIComponent(ticker)}?period=${period}&rf=${rf}&include_macro=${includeMacro}&refresh=${refresh}&snapshot_only=${snapshotOnly}`
   );
+}
+
+export function getExportPricesUrl(ticker: string, period: string): string {
+  return `${API_BASE}/api/export/prices/${encodeURIComponent(ticker)}?period=${period}`;
+}
+
+export function getExportFactorPanelUrl(
+  ticker: string,
+  period: string,
+  rf: number,
+  includeMacro: boolean
+): string {
+  return `${API_BASE}/api/export/factor-panel/${encodeURIComponent(ticker)}?period=${period}&rf=${rf}&include_macro=${includeMacro}`;
 }
 
 export async function updateSupplyChain(

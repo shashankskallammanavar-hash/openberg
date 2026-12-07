@@ -141,6 +141,12 @@ def run_monthly_macro_apt(
     repo_b = _safe_float(fit.params.get("d_repo_pp"))
     cpi_b = _safe_float(fit.params.get("d_cpi_pp"))
     spread_b = _safe_float(fit.params.get("term_spread"))
+    active_repo_months = int((merged["d_repo_pp"].abs() > 1e-6).sum())
+    n_obs_m = int(len(merged))
+    low_dof_warning = (
+        f"Structural explanatory fit only ({n_obs_m} monthly obs, {len(active_cols)} regressors, "
+        f"and only {active_repo_months} month(s) with non-zero RBI Repo moves); excluded from short-term directional verdicts."
+    )
 
     profile_tags = []
     if repo_b < -1.0:
@@ -170,6 +176,8 @@ def run_monthly_macro_apt(
     return {
         "available": True,
         "n_months": int(len(merged)),
+        "active_repo_change_months": active_repo_months,
+        "low_dof_warning": low_dof_warning,
         "start_month": merged.index[0].strftime("%Y-%m"),
         "end_month": merged.index[-1].strftime("%Y-%m"),
         "r2": round(_safe_float(fit.rsquared), 4),

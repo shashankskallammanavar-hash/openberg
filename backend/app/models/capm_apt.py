@@ -1,6 +1,15 @@
-"""CAPM and Extended Supply-Chain + News + Weekday + Macro APT econometrics
-with Newey-West HAC standard errors, VIF diagnostics, Day-of-Week Wald F-test,
-80/20 walk-forward out-of-sample validation, and implied price reconstruction."""
+"""CAPM and Extended Supply-Chain + News + Weekday + Macro APT econometrics.
+
+Explicitly separates two modes:
+1. EXPLAIN TODAY (Contemporaneous Factor Attribution): aligns realized NSE-day t factors
+   (with cross-border series lagged strictly prior to NSE day t and post-15:30 IST news
+   shifted forward) using Newey-West HAC SEs, VIF diagnostics, Day-of-Week Wald F-test,
+   and conditional attribution paths (clearly marked non-predictive).
+2. FORECAST TOMORROW (Strictly Causal t-1 -> t Expanding Walk-Forward): uses only
+   predictors finalized prior to NSE market open on day t, evaluated via expanding
+   walk-forward folds against Zero Excess Return and Expanding Trailing Mean benchmarks,
+   with Clark-West nested tests and empirical OOS residual bands.
+"""
 
 from __future__ import annotations
 
@@ -9,9 +18,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
-from sklearn.linear_model import ElasticNetCV
+from scipy import stats
+from sklearn.linear_model import ElasticNetCV, RidgeCV
 from sklearn.preprocessing import StandardScaler
 from statsmodels.stats.outliers_influence import variance_inflation_factor
+
+from .. import market_data, news_engine
 
 
 def _safe_float(v: Any, default: float = 0.0) -> float:
@@ -22,10 +34,125 @@ def _safe_float(v: Any, default: float = 0.0) -> float:
         return default
 
 
+def clark_west_test(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    y_bench: np.ndarray | None = None,
+) -> tuple[float, float]:
+    """Compute Clark-West (2007) one-sided statistic comparing `y_pred` vs `y_bench` (default 0)."""
+    yt = np.asarray(y_true, dtype=float)
+    yp = np.asarray(y_pred, dtype=float)
+    yb = np.zeros_like(yt) if y_bench is None else np.asarray(y_bench, dtype=float)
+    if len(yt) < 10:
+        return 0.0, 1.0
+    e_b = yt - yb
+    e_m = yt - yp
+    f_cw = (e_b ** 2) - ((e_m ** 2) - ((yb - yp) ** 2))
+    denom = float(np.std(f_cw, ddof=1) / np.sqrt(len(f_cw)))
+    if denom <= 1e-14:
+        return 0.0, 1.0
+    t_stat = float(np.mean(f_cw) / denom)
+    p_val = float(1.0 - stats.norm.cdf(t_stat))
+    return round(t_stat, 3), round(p_val, 4)
+
+
+def evaluate_oos_predictions(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    y_bench_mean: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Evaluate out-of-sample forecasts against Zero Excess Return and Trailing Mean."""
+    yt = np.asarray(y_true, dtype=float)
+    yp = np.asarray(y_pred, dtype=float)
+    n = len(yt)
+    if n < 5:
+        return {
+            "n_oos": int(n),
+            "rmse_bps": 0.0,
+            "naive_zero_rmse_bps": 0.0,
+            "naive_mean_rmse_bps": 0.0,
+            "oos_r2": 0.0,
+            "oos_r2_vs_zero": 0.0,
+            "hit_rate_pct": 50.0,
+            "majority_base_rate_pct": 50.0,
+            "accuracy_edge_pct": 0.0,
+            "binom_p_value": 1.0,
+            "cw_stat_vs_zero": 0.0,
+            "cw_p_vs_zero": 1.0,
+            "cw_stat_vs_mean": 0.0,
+            "cw_p_vs_mean": 1.0,
+        }
+
+    err = yt - yp
+    rmse = float(np.sqrt(np.mean(err ** 2)))
+    yb_mean = np.full(n, float(np.mean(yt))) if y_bench_mean is None else np.asarray(y_bench_mean, dtype=float)
+    rmse_zero = float(np.sqrt(np.mean(yt ** 2)))
+    rmse_mean = float(np.sqrt(np.mean((yt - yb_mean) ** 2)))
+
+    ss_res = float(np.sum(err ** 2))
+    ss_tot_mean = float(np.sum((yt - np.mean(yt)) ** 2))
+    ss_tot_zero = float(np.sum(yt ** 2))
+
+    oos_r2_mean = 1.0 - (ss_res / ss_tot_mean) if ss_tot_mean > 1e-14 else 0.0
+    oos_r2_zero = 1.0 - (ss_res / ss_tot_zero) if ss_tot_zero > 1e-14 else 0.0
+
+    # Directional hit rate vs non-trivial majority-class base rate
+    pred_pos = yp > 0
+    actual_pos = yt > 0
+    n_hits = int(np.sum(pred_pos == actual_pos))
+    hit_rate = float(n_hits / n)
+    pos_share = float(np.mean(actual_pos))
+    base_rate = float(max(pos_share, 1.0 - pos_share))
+    try:
+        binom_p = float(stats.binomtest(n_hits, n, p=min(0.99, max(0.01, base_rate)), alternative="greater").pvalue)
+    except Exception:
+        binom_p = 1.0
+
+    cw_z_t, cw_z_p = clark_west_test(yt, yp, np.zeros_like(yt))
+    cw_m_t, cw_m_p = clark_west_test(yt, yp, yb_mean)
+
+    return {
+        "n_oos": int(n),
+        "rmse_bps": round(rmse * 10000.0, 2),
+        "naive_zero_rmse_bps": round(rmse_zero * 10000.0, 2),
+        "naive_mean_rmse_bps": round(rmse_mean * 10000.0, 2),
+        "oos_r2": round(float(oos_r2_mean), 4),
+        "oos_r2_vs_zero": round(float(oos_r2_zero), 4),
+        "hit_rate_pct": round(hit_rate * 100.0, 1),
+        "majority_base_rate_pct": round(base_rate * 100.0, 1),
+        "accuracy_edge_pct": round((hit_rate - base_rate) * 100.0, 1),
+        "binom_p_value": round(binom_p, 4),
+        "cw_stat_vs_zero": cw_z_t,
+        "cw_p_vs_zero": cw_z_p,
+        "cw_stat_vs_mean": cw_m_t,
+        "cw_p_vs_mean": cw_m_p,
+    }
+
+
+def _oos_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, Any]:
+    res = evaluate_oos_predictions(y_true, y_pred)
+    return {
+        "rmse_bps": res["rmse_bps"],
+        "oos_r2": res["oos_r2"],
+        "oos_r2_vs_zero": res["oos_r2_vs_zero"],
+        "hit_rate_pct": res["hit_rate_pct"],
+        "majority_base_rate_pct": res["majority_base_rate_pct"],
+        "cw_stat_vs_zero": res["cw_stat_vs_zero"],
+        "cw_p_vs_zero": res["cw_p_vs_zero"],
+    }
+
+
 def build_weighted_basket(
-    returns_df: pd.DataFrame, peers: list[dict[str, Any]]
+    returns_df: pd.DataFrame,
+    peers: list[dict[str, Any]],
+    lag_nse_days: int = 0,
 ) -> pd.Series:
-    """Compute normalized weighted daily return series for supplier or customer peers."""
+    """Compute normalized weighted daily return series for supplier or customer peers.
+
+    When `lag_nse_days > 0` (strictly causal forecast mode), Indian peers are lagged by
+    `lag_nse_days`, while cross-border peers in `returns_df` (already mapped to `f_dt < t`)
+    remain on the latest settled bar prior to NSE day `t` so they are never double-lagged.
+    """
     valid = []
     for p in peers:
         sym = str(p.get("peer_ticker", "")).upper()
@@ -35,9 +162,17 @@ def build_weighted_basket(
     if not valid:
         return pd.Series(0.0, index=returns_df.index)
 
-    sub = pd.DataFrame({sym: returns_df[sym] for sym, _ in valid}, index=returns_df.index)
-    weights = pd.Series({sym: w for sym, w in valid})
-    # Dynamic re-normalization if one peer has missing holiday dates
+    series_map: dict[str, pd.Series] = {}
+    weights_map: dict[str, float] = {}
+    for sym, w in valid:
+        s = returns_df[sym]
+        if lag_nse_days > 0 and market_data.is_nse_native(sym):
+            s = s.shift(lag_nse_days)
+        series_map[sym] = s
+        weights_map[sym] = w
+
+    sub = pd.DataFrame(series_map, index=returns_df.index)
+    weights = pd.Series(weights_map)
     avail_mask = sub.notna().astype(float)
     weighted_sum = sub.fillna(0.0).mul(weights, axis=1).sum(axis=1)
     weight_denom = avail_mask.mul(weights, axis=1).sum(axis=1)
@@ -48,8 +183,11 @@ def build_weighted_basket(
 def align_news_to_trading_days(
     trading_dates: pd.DatetimeIndex, news_events: list[dict[str, Any]]
 ) -> tuple[pd.Series, pd.Series]:
-    """Map news events onto trading days (snapping weekend/holiday events forward up to 3 days)
-    and return (same_day_score, decayed_3d_score)."""
+    """Map news events onto trading days using IST cutoff rules (`effective_nse_event_date`).
+
+    - Pre-15:30 IST headlines map to that day's session.
+    - Post-15:30 IST or date-only headlines shift forward +1 calendar day before snapping.
+    """
     raw = pd.Series(0.0, index=trading_dates, dtype=float)
     if not news_events or len(trading_dates) == 0:
         return raw, raw.copy()
@@ -57,21 +195,19 @@ def align_news_to_trading_days(
     buckets: dict[pd.Timestamp, list[float]] = {}
     for ev in news_events:
         try:
-            dt = pd.to_datetime(ev["published_at"])
+            dt = news_engine.effective_nse_event_date(str(ev["published_at"]))
             score = float(ev.get("sentiment_score", 0.0))
         except Exception:
             continue
-        # Snap to same or next trading day within 4 calendar days
-        pos = trading_dates.searchsorted(dt)
+        pos = int(trading_dates.searchsorted(dt))
         if pos < len(trading_dates):
             td = trading_dates[pos]
-            if (td - dt).days <= 4:
+            if (td - dt).days <= 5:
                 buckets.setdefault(td, []).append(score)
 
     for td, scores in buckets.items():
         raw.loc[td] = float(np.clip(np.mean(scores), -1.0, 1.0))
 
-    # 3-day exponentially decayed carry (halflife ~1 trading day)
     decayed = raw.ewm(halflife=1.0, adjust=False).mean()
     return raw, decayed
 
@@ -87,7 +223,8 @@ def prepare_factor_dataset(
     include_macro: bool = True,
     rf_series: pd.Series | None = None,
 ) -> pd.DataFrame:
-    """Assemble clean aligned daily modeling DataFrame."""
+    """Assemble clean NSE-calendar daily modeling DataFrame with both contemporaneous (`t`)
+    and causal prior-close (`t-1` / pre-open) columns."""
     sym = target_ticker.upper()
     if sym not in returns_df.columns or "^NSEI" not in returns_df.columns:
         return pd.DataFrame()
@@ -106,34 +243,40 @@ def prepare_factor_dataset(
     df["rf_daily"] = rf_daily_vec
     df["target_excess"] = df["target_ret"] - df["rf_daily"]
     df["mkt_excess"] = df["mkt_ret"] - df["rf_daily"]
-    df["input_ret"] = build_weighted_basket(returns_df.reindex(df.index), inputs)
-    df["output_ret"] = build_weighted_basket(returns_df.reindex(df.index), outputs)
+
+    aligned_rets = returns_df.reindex(df.index)
+    # Contemporaneous baskets (NSE peers at t; foreign peers already at settled f_dt < t)
+    df["input_ret"] = build_weighted_basket(aligned_rets, inputs, lag_nse_days=0)
+    df["output_ret"] = build_weighted_basket(aligned_rets, outputs, lag_nse_days=0)
+
+    # Strictly causal pre-open baskets (NSE peers shifted t-1; foreign peers settled f_dt < t)
+    df["input_causal"] = build_weighted_basket(aligned_rets, inputs, lag_nse_days=1)
+    df["output_causal"] = build_weighted_basket(aligned_rets, outputs, lag_nse_days=1)
 
     news_raw, news_decayed = align_news_to_trading_days(df.index, news_events)
     df["news_raw"] = news_raw
     df["news_score"] = news_decayed
+    df["news_causal"] = news_decayed.shift(1).fillna(0.0)
 
-    # Macro APT controls (avoid exact duplicate if macro ticker is already in supply-chain links)
     sc_tickers = {str(p.get("peer_ticker", "")).upper() for p in (inputs + outputs)}
     if include_macro:
-        df["d_vix"] = returns_df["^INDIAVIX"].reindex(df.index).fillna(0.0) if "^INDIAVIX" in returns_df.columns else 0.0
+        df["d_vix"] = aligned_rets["^INDIAVIX"].fillna(0.0) if "^INDIAVIX" in aligned_rets.columns else 0.0
         df["d_usdinr"] = (
-            returns_df["INR=X"].reindex(df.index).fillna(0.0)
-            if ("INR=X" in returns_df.columns and "INR=X" not in sc_tickers)
+            aligned_rets["INR=X"].fillna(0.0)
+            if ("INR=X" in aligned_rets.columns and "INR=X" not in sc_tickers)
             else 0.0
         )
         df["d_brent"] = (
-            returns_df["BZ=F"].reindex(df.index).fillna(0.0)
-            if ("BZ=F" in returns_df.columns and "BZ=F" not in sc_tickers)
+            aligned_rets["BZ=F"].fillna(0.0)
+            if ("BZ=F" in aligned_rets.columns and "BZ=F" not in sc_tickers)
             else 0.0
         )
-        df["d_us10y"] = returns_df["^TNX"].reindex(df.index).fillna(0.0) if "^TNX" in returns_df.columns else 0.0
-        df["d_gold"] = returns_df["GC=F"].reindex(df.index).fillna(0.0) if "GC=F" in returns_df.columns else 0.0
-        df["d_copper"] = returns_df["HG=F"].reindex(df.index).fillna(0.0) if "HG=F" in returns_df.columns else 0.0
+        df["d_us10y"] = aligned_rets["^TNX"].fillna(0.0) if "^TNX" in aligned_rets.columns else 0.0
+        df["d_gold"] = aligned_rets["GC=F"].fillna(0.0) if "GC=F" in aligned_rets.columns else 0.0
+        df["d_copper"] = aligned_rets["HG=F"].fillna(0.0) if "HG=F" in aligned_rets.columns else 0.0
 
-        # Orthogonalized Bank Nifty residual (rate/credit channel stripped of NIFTY 50)
-        if "^NSEBANK" in returns_df.columns and len(df) >= 20:
-            bank_r = returns_df["^NSEBANK"].reindex(df.index).fillna(0.0)
+        if "^NSEBANK" in aligned_rets.columns and len(df) >= 20:
+            bank_r = aligned_rets["^NSEBANK"].fillna(0.0)
             try:
                 bfit = sm.OLS(bank_r, sm.add_constant(df["mkt_ret"], has_constant="add")).fit()
                 df["d_bank_resid"] = bfit.resid
@@ -142,7 +285,15 @@ def prepare_factor_dataset(
         else:
             df["d_bank_resid"] = 0.0
 
-    # Weekday dummies (Reference = Wednesday / dayofweek == 2)
+        # Strictly pre-open NSE macro lags (foreign macros in aligned_rets are already f_dt < t)
+        df["d_vix_lag1"] = df["d_vix"].shift(1).fillna(0.0)
+        df["d_bank_lag1"] = df["d_bank_resid"].shift(1).fillna(0.0)
+
+    # Strictly causal market/own lags
+    df["mkt_lag1"] = df["mkt_excess"].shift(1)
+    df["own_lag1"] = df["target_excess"].shift(1)
+    df["own_mom5"] = df["target_excess"].rolling(5).mean().shift(1)
+
     dow = df.index.dayofweek
     df["dow_mon"] = (dow == 0).astype(float)
     df["dow_tue"] = (dow == 1).astype(float)
@@ -150,7 +301,6 @@ def prepare_factor_dataset(
     df["dow_fri"] = (dow == 4).astype(float)
     df["weekday_name"] = df.index.day_name()
 
-    # Attach close price for implied price curve reconstruction
     if target_ohlcv is not None and not target_ohlcv.empty and "close" in target_ohlcv.columns:
         df["close"] = target_ohlcv["close"].reindex(df.index).ffill()
     else:
@@ -159,42 +309,98 @@ def prepare_factor_dataset(
     return df.dropna(subset=["target_excess", "mkt_excess", "close"])
 
 
-def _oos_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
-    if len(y_true) < 5:
-        return {"rmse_bps": 0.0, "oos_r2": 0.0, "hit_rate_pct": 50.0}
-    err = y_true - y_pred
-    rmse = float(np.sqrt(np.mean(err ** 2)))
-    ss_res = float(np.sum(err ** 2))
-    ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
-    oos_r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-14 else 0.0
-    hits = np.mean(np.sign(y_true) == np.sign(y_pred)) * 100.0
-    return {
-        "rmse_bps": round(rmse * 10000.0, 2),
-        "oos_r2": round(float(oos_r2), 4),
-        "hit_rate_pct": round(float(hits), 1),
+def build_next_session_causal_row(
+    df: pd.DataFrame,
+    frames: dict[str, pd.DataFrame],
+    inputs: list[dict[str, Any]],
+    outputs: list[dict[str, Any]],
+    feature_cols: list[str],
+) -> dict[str, float]:
+    """Assemble tomorrow's (`t+1`) strictly causal pre-open feature vector using latest closes."""
+    last_dt = df.index[-1]
+    next_dt = last_dt + pd.Timedelta(days=1)
+    while next_dt.dayofweek >= 5:
+        next_dt += pd.Timedelta(days=1)
+
+    def _latest_foreign_ret(sym: str) -> float:
+        f_df = frames.get(sym)
+        if f_df is None or len(f_df) < 2:
+            return 0.0
+        s = f_df["close"].sort_index()
+        f_dates = s.index
+        # Any settled foreign close up to last NSE day (`<= last_dt`) precedes tomorrow's NSE open
+        valid_pos = int(f_dates.searchsorted(last_dt, side="right")) - 1
+        if valid_pos >= 1:
+            c1 = float(s.iloc[valid_pos])
+            c0 = float(s.iloc[valid_pos - 1])
+            if c0 > 0:
+                return (c1 / c0) - 1.0
+        return 0.0
+
+    def _latest_basket(peers: list[dict[str, Any]]) -> float:
+        num, den = 0.0, 0.0
+        for p in peers:
+            pt = str(p.get("peer_ticker", "")).upper()
+            w = float(p.get("weight") or 0.0)
+            if w <= 0:
+                continue
+            if market_data.is_nse_native(pt):
+                f_df = frames.get(pt)
+                if f_df is not None and len(f_df) >= 2:
+                    s = f_df["close"].sort_index()
+                    if last_dt in s.index:
+                        pos = s.index.get_loc(last_dt)
+                        if isinstance(pos, (int, np.integer)) and pos >= 1 and s.iloc[pos - 1] > 0:
+                            num += w * (float(s.iloc[pos]) / float(s.iloc[pos - 1]) - 1.0)
+                            den += w
+            else:
+                r = _latest_foreign_ret(pt)
+                num += w * r
+                den += w
+        return num / den if den > 0 else 0.0
+
+    sc_tickers = {str(p.get("peer_ticker", "")).upper() for p in (inputs + outputs)}
+    row: dict[str, float] = {
+        "mkt_lag1": float(df["mkt_excess"].iloc[-1]),
+        "input_causal": _latest_basket(inputs),
+        "output_causal": _latest_basket(outputs),
+        "own_lag1": float(df["target_excess"].iloc[-1]),
+        "own_mom5": float(df["target_excess"].tail(5).mean()),
+        "news_causal": float(df["news_score"].iloc[-1]) if "news_score" in df.columns else 0.0,
+        "d_vix_lag1": float(df["d_vix"].iloc[-1]) if "d_vix" in df.columns else 0.0,
+        "d_bank_lag1": float(df["d_bank_resid"].iloc[-1]) if "d_bank_resid" in df.columns else 0.0,
+        "d_usdinr": 0.0 if "INR=X" in sc_tickers else _latest_foreign_ret("INR=X"),
+        "d_brent": 0.0 if "BZ=F" in sc_tickers else _latest_foreign_ret("BZ=F"),
+        "d_us10y": _latest_foreign_ret("^TNX"),
+        "d_gold": _latest_foreign_ret("GC=F"),
+        "d_copper": _latest_foreign_ret("HG=F"),
+        "dow_mon": 1.0 if next_dt.dayofweek == 0 else 0.0,
+        "dow_tue": 1.0 if next_dt.dayofweek == 1 else 0.0,
+        "dow_thu": 1.0 if next_dt.dayofweek == 3 else 0.0,
+        "dow_fri": 1.0 if next_dt.dayofweek == 4 else 0.0,
     }
+    return {c: float(row.get(c, 0.0)) for c in feature_cols}
 
 
-def _reconstruct_price_path(
+def _reconstruct_attribution_paths(
     dates: pd.DatetimeIndex,
     actual_close: np.ndarray,
     pred_excess: np.ndarray,
     rf_daily: float,
     split_idx: int,
 ) -> list[dict[str, Any]]:
-    """Anchor implied price at OOS start (plus one-step-ahead in-sample fitted path)."""
+    """Build conditional ex-post attribution price paths (explicitly non-predictive)."""
     pred_ret = pred_excess + rf_daily
     n = len(actual_close)
-    implied_oos = np.full(n, np.nan)
-    if split_idx < n and split_idx >= 1:
-        implied_oos[split_idx - 1] = actual_close[split_idx - 1]
+    attr_oos = np.full(n, np.nan)
+    if 1 <= split_idx < n:
+        attr_oos[split_idx - 1] = actual_close[split_idx - 1]
         for i in range(split_idx, n):
-            implied_oos[i] = implied_oos[i - 1] * (1.0 + pred_ret[i])
-    # In-sample 1-step implied next-day price: P_{t-1} * (1 + E[R_t])
-    one_step = np.empty(n)
-    one_step[0] = actual_close[0]
+            attr_oos[i] = attr_oos[i - 1] * (1.0 + pred_ret[i])
+    attr_step = np.empty(n)
+    attr_step[0] = actual_close[0]
     for i in range(1, n):
-        one_step[i] = actual_close[i - 1] * (1.0 + pred_ret[i])
+        attr_step[i] = actual_close[i - 1] * (1.0 + pred_ret[i])
 
     out = []
     for i, dt in enumerate(dates):
@@ -202,31 +408,186 @@ def _reconstruct_price_path(
             {
                 "date": dt.strftime("%Y-%m-%d"),
                 "actual_close": round(float(actual_close[i]), 2),
-                "one_step_implied": round(float(one_step[i]), 2),
-                "oos_cumulative_implied": round(float(implied_oos[i]), 2) if np.isfinite(implied_oos[i]) else None,
+                "attr_one_step": round(float(attr_step[i]), 2),
+                "attr_oos_path": round(float(attr_oos[i]), 2) if np.isfinite(attr_oos[i]) else None,
             }
         )
     return out
+
+
+def _run_causal_expanding_forecast(
+    df: pd.DataFrame,
+    frames: dict[str, pd.DataFrame],
+    inputs: list[dict[str, Any]],
+    outputs: list[dict[str, Any]],
+    include_macro: bool = True,
+) -> dict[str, Any]:
+    """Run strictly causal t-1 -> t expanding walk-forward forecasts vs Naive Zero & Mean."""
+    base_cols = [
+        "mkt_lag1",
+        "input_causal",
+        "output_causal",
+        "own_lag1",
+        "own_mom5",
+    ]
+    if include_macro:
+        base_cols.extend(["d_vix_lag1", "d_bank_lag1", "d_usdinr", "d_brent", "d_us10y", "d_gold", "d_copper"])
+
+    work = df.dropna(subset=["mkt_lag1", "own_lag1", "own_mom5"]).copy()
+    if len(work) < 80:
+        return {"available": False, "reason": "Need >= 80 NSE trading days for causal walk-forward."}
+
+    # Check weekday significance strictly on initial pre-OOS training block (65%)
+    n = len(work)
+    init_end = max(60, int(n * 0.65))
+    tr_init = work.iloc[:init_end]
+    train_news_days = int((tr_init["news_raw"].abs() > 0).sum()) if "news_raw" in tr_init.columns else 0
+    cand_cols = [c for c in base_cols if c in work.columns and tr_init[c].std() > 1e-10]
+    if train_news_days >= 8 and "news_causal" in work.columns and tr_init["news_causal"].std() > 1e-10:
+        cand_cols.append("news_causal")
+
+    dow_cols = ["dow_mon", "dow_tue", "dow_thu", "dow_fri"]
+    try:
+        dw_fit = sm.OLS(tr_init["target_excess"], sm.add_constant(tr_init[dow_cols], has_constant="add")).fit()
+        dw_wald = dw_fit.wald_test(" = 0, ".join(dow_cols) + " = 0", use_f=True, scalar=True)
+        if _safe_float(dw_wald.pvalue, 1.0) <= 0.10:
+            cand_cols.extend(dow_cols)
+    except Exception:
+        pass
+
+    if not cand_cols:
+        cand_cols = ["mkt_lag1"]
+
+    # Expanding 1-step-ahead walk-forward starting at 65% (also report final 80/20 slice + 3 folds)
+    y_all = work["target_excess"].values
+    X_all = work[cand_cols].values
+    dates_eval = work.index[init_end:]
+    y_eval = y_all[init_end:]
+    m = len(y_eval)
+
+    ols_preds = np.zeros(m)
+    ridge_preds = np.zeros(m)
+    naive_mean_preds = np.zeros(m)
+    alphas = np.logspace(-1, 4, 15)
+
+    for k, idx in enumerate(range(init_end, n)):
+        y_tr = y_all[:idx]
+        X_tr = X_all[:idx]
+        X_te = X_all[idx : idx + 1]
+        naive_mean_preds[k] = float(np.mean(y_tr))
+        try:
+            fit_o = sm.OLS(y_tr, sm.add_constant(X_tr, has_constant="add")).fit()
+            x_te_c = np.concatenate([[1.0], X_te[0]])
+            ols_preds[k] = float(np.dot(fit_o.params, x_te_c))
+        except Exception:
+            ols_preds[k] = naive_mean_preds[k]
+
+        try:
+            sc = StandardScaler()
+            X_tr_s = sc.fit_transform(X_tr)
+            X_te_s = sc.transform(X_te)
+            # Refit RidgeCV every 5 days (or first day) for fast responsive walk-forward
+            if k % 5 == 0 or k == 0:
+                rfit = RidgeCV(alphas=alphas).fit(X_tr_s, y_tr)
+            ridge_preds[k] = float(rfit.predict(X_te_s)[0])
+        except Exception:
+            ridge_preds[k] = naive_mean_preds[k]
+
+    ols_stats = evaluate_oos_predictions(y_eval, ols_preds, naive_mean_preds)
+    ridge_stats = evaluate_oos_predictions(y_eval, ridge_preds, naive_mean_preds)
+    naive_mean_stats = evaluate_oos_predictions(y_eval, naive_mean_preds, naive_mean_preds)
+    naive_zero_stats = evaluate_oos_predictions(y_eval, np.zeros(m), naive_mean_preds)
+
+    # Multi-fold breakdown across 3 equal contiguous expanding folds
+    fold_bounds = np.array_split(np.arange(m), 3)
+    folds = []
+    for fi, f_idx in enumerate(fold_bounds, start=1):
+        if len(f_idx) < 5:
+            continue
+        f_res = evaluate_oos_predictions(y_eval[f_idx], ridge_preds[f_idx], naive_mean_preds[f_idx])
+        folds.append(
+            {
+                "fold": f"Fold {fi}",
+                "start_date": dates_eval[f_idx[0]].strftime("%Y-%m-%d"),
+                "end_date": dates_eval[f_idx[-1]].strftime("%Y-%m-%d"),
+                "n_days": int(len(f_idx)),
+                "oos_r2_vs_zero": f_res["oos_r2_vs_zero"],
+                "hit_rate_pct": f_res["hit_rate_pct"],
+                "base_rate_pct": f_res["majority_base_rate_pct"],
+                "cw_stat_vs_zero": f_res["cw_stat_vs_zero"],
+            }
+        )
+
+    # Empirical OOS residual error distribution (from Causal Expanding Ridge)
+    resids_bps = (y_eval - ridge_preds) * 10000.0
+    resid_std_bps = float(np.std(resids_bps, ddof=1))
+    q10, q90 = np.percentile(resids_bps, [10, 90])
+    q025, q975 = np.percentile(resids_bps, [2.5, 97.5])
+
+    # Tomorrow's strictly causal prediction (`t -> t+1`) fit on full finalized sample through `t`
+    next_row = build_next_session_causal_row(work, frames, inputs, outputs, cand_cols)
+    x_next = np.array([[next_row[c] for c in cand_cols]])
+    sc_full = StandardScaler()
+    ridge_full = RidgeCV(alphas=alphas).fit(sc_full.fit_transform(X_all), y_all)
+    next_ridge_bps = float(ridge_full.predict(sc_full.transform(x_next))[0] * 10000.0)
+    try:
+        ols_full = sm.OLS(y_all, sm.add_constant(X_all, has_constant="add")).fit()
+        next_ols_bps = float(np.dot(ols_full.params, np.concatenate([[1.0], x_next[0]])) * 10000.0)
+    except Exception:
+        next_ols_bps = next_ridge_bps
+
+    # 80/20 slice alignment for Leaderboard parity with Backtest
+    split_80 = max(30, int(len(df) * 0.8))
+    tail_n = max(10, len(df) - split_80)
+    tail_slice = slice(-min(m, tail_n), None)
+
+    return {
+        "available": True,
+        "n_eval": int(m),
+        "eval_start_date": dates_eval[0].strftime("%Y-%m-%d"),
+        "feature_cols": cand_cols,
+        "ols_oos": ols_stats,
+        "ridge_oos": ridge_stats,
+        "ols_80_20": evaluate_oos_predictions(y_eval[tail_slice], ols_preds[tail_slice], naive_mean_preds[tail_slice]),
+        "ridge_80_20": evaluate_oos_predictions(y_eval[tail_slice], ridge_preds[tail_slice], naive_mean_preds[tail_slice]),
+        "naive_zero_oos": naive_zero_stats,
+        "naive_mean_oos": naive_mean_stats,
+        "folds": folds,
+        "next_day_ridge_bps": round(next_ridge_bps, 2),
+        "next_day_ols_bps": round(next_ols_bps, 2),
+        "residual_distribution": {
+            "std_bps": round(resid_std_bps, 1),
+            "q10_bps": round(float(q10), 1),
+            "q90_bps": round(float(q90), 1),
+            "q025_bps": round(float(q025), 1),
+            "q975_bps": round(float(q975), 1),
+        },
+        "eval_dates": [d.strftime("%Y-%m-%d") for d in dates_eval],
+        "ridge_preds": ridge_preds.tolist(),
+        "ols_preds": ols_preds.tolist(),
+    }
 
 
 def run_capm_and_apt(
     df: pd.DataFrame,
     rf_annual: float = 0.067,
     include_macro: bool = True,
+    frames: dict[str, pd.DataFrame] | None = None,
+    inputs: list[dict[str, Any]] | None = None,
+    outputs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Fit CAPM and Extended Supply-Chain APT with Newey-West HAC SEs, VIF,
-    Day-of-Week Wald F-test, and 80/20 walk-forward validation."""
+    """Run Mode 1 (Explain Today Attribution) and Mode 2 (Forecast Tomorrow Causal Walk-Forward)."""
     if df.empty or len(df) < 40:
-        return {"error": "Insufficient aligned trading days (need >= 40 days)."}
+        return {"error": "Insufficient aligned NSE trading days (need >= 40 days)."}
 
     rf_daily = (1.0 + rf_annual) ** (1.0 / 252.0) - 1.0
     y = df["target_excess"]
 
-    # 1. Baseline CAPM
+    # 1. Baseline CAPM (with true alpha t-stat & p-value alongside beta t-stat)
     X_capm = sm.add_constant(df[["mkt_excess"]], has_constant="add")
     capm_fit = sm.OLS(y, X_capm).fit(cov_type="HAC", cov_kwds={"maxlags": 5})
 
-    # 2. Extended APT (drop zero-variance columns gracefully)
+    # 2. Mode 1: Contemporaneous Supply-Chain + Pre-Open Foreign Macro Attribution
     candidate_cols = ["mkt_excess", "input_ret", "output_ret", "news_score"]
     if include_macro:
         candidate_cols.extend(["d_vix", "d_usdinr", "d_brent", "d_bank_resid", "d_us10y", "d_gold", "d_copper"])
@@ -237,27 +598,25 @@ def run_capm_and_apt(
     X_apt = sm.add_constant(df[active_cols], has_constant="add")
     apt_fit = sm.OLS(y, X_apt).fit(cov_type="HAC", cov_kwds={"maxlags": 5})
 
-    # Coefficient table
     labels = {
         "const": "Alpha (Daily Intercept)",
-        "mkt_excess": "Market Excess (NIFTY 50)",
-        "input_ret": "Input Suppliers Basket",
-        "output_ret": "Output Customers Basket",
-        "news_score": "News Sentiment (3d EWM)",
-        "d_vix": "Macro: India VIX Change",
-        "d_usdinr": "Macro: USD/INR Change",
-        "d_brent": "Macro: Brent Crude Change",
-        "d_bank_resid": "Macro: Bank Credit Spread (Residual)",
-        "d_us10y": "Macro: US 10Y Yield (^TNX)",
-        "d_gold": "Macro: Gold (Inflation Hedge)",
-        "d_copper": "Macro: Copper (Industrial Demand)",
+        "mkt_excess": "Market Excess (NIFTY 50, t)",
+        "input_ret": "Input Suppliers (NSE t / Foreign <t)",
+        "output_ret": "Output Customers (NSE t / Foreign <t)",
+        "news_score": "News Sentiment (IST Cutoff Aligned)",
+        "d_vix": "Macro: India VIX Change (t)",
+        "d_usdinr": "Macro: USD/INR Change (<t)",
+        "d_brent": "Macro: Brent Crude (<t Overnight)",
+        "d_bank_resid": "Macro: Bank Credit Spread (t)",
+        "d_us10y": "Macro: US 10Y Yield (<t Overnight)",
+        "d_gold": "Macro: Gold (<t Overnight)",
+        "d_copper": "Macro: Copper (<t Overnight)",
         "dow_mon": "Weekday: Monday (vs Wed)",
         "dow_tue": "Weekday: Tuesday (vs Wed)",
         "dow_thu": "Weekday: Thursday (vs Wed)",
         "dow_fri": "Weekday: Friday (vs Wed)",
     }
 
-    # VIF on continuous factors
     cont_cols = [c for c in active_cols if not c.startswith("dow_")]
     vif_map: dict[str, float] = {}
     if len(cont_cols) >= 2:
@@ -303,16 +662,10 @@ def run_capm_and_apt(
                 if sig
                 else f"No statistically significant mean return difference across weekdays (p={p_val:.4f} >= 0.05)."
             )
-            dow_test = {
-                "f_stat": round(f_stat, 3),
-                "p_value": round(p_val, 4),
-                "significant": sig,
-                "verdict": verdict,
-            }
+            dow_test = {"f_stat": round(f_stat, 3), "p_value": round(p_val, 4), "significant": sig, "verdict": verdict}
         except Exception:
             pass
 
-    # Weekday summary stats (mean return bps + annualized vol % per weekday)
     weekday_stats = []
     for dow_idx, day_name in [(0, "Monday"), (1, "Tuesday"), (2, "Wednesday"), (3, "Thursday"), (4, "Friday")]:
         sub = df.loc[df.index.dayofweek == dow_idx, "target_ret"]
@@ -327,71 +680,38 @@ def run_capm_and_apt(
                 }
             )
 
-    # 80/20 Walk-Forward Out-of-Sample Validation
+    # Contemporaneous 80/20 attribution generalization (explicitly marked EX-POST, NOT forecast)
     split_idx = max(30, int(len(df) * 0.8))
     train_df = df.iloc[:split_idx]
     test_df = df.iloc[split_idx:]
 
     capm_train = sm.OLS(train_df["target_excess"], sm.add_constant(train_df[["mkt_excess"]], has_constant="add")).fit()
-    capm_oos_pred = capm_train.predict(sm.add_constant(test_df[["mkt_excess"]], has_constant="add")).values
+    capm_attr_oos_pred = capm_train.predict(sm.add_constant(test_df[["mkt_excess"]], has_constant="add")).values
 
     apt_train_cols = []
     for c in active_cols:
         if train_df[c].std() <= 1e-10:
             continue
-        # Only include news_score in OOS prediction if training window has >= 8 real news days;
-        # recent RSS/Yahoo feeds live predominantly in the trailing test window.
         if c == "news_score" and int((train_df["news_raw"].abs() > 0).sum()) < 8:
             continue
         apt_train_cols.append(c)
 
-    # Upgrade #2: Prune weak weekday dummies (p > 0.10) & noisy macro controls (|t| < 0.85) in OOS split
-    pruned_reasons: list[str] = []
-    apt_train_raw = sm.OLS(train_df["target_excess"], sm.add_constant(train_df[apt_train_cols], has_constant="add")).fit()
-    train_dow_cols = [c for c in dow_cols if c in apt_train_cols]
-    keep_dow = True
-    if train_dow_cols:
-        try:
-            tr_wald = apt_train_raw.wald_test(" = 0, ".join(train_dow_cols) + " = 0", use_f=True, scalar=True)
-            tr_dow_p = _safe_float(tr_wald.pvalue, 1.0)
-            if tr_dow_p > 0.10:
-                keep_dow = False
-                pruned_reasons.append(f"dropped weekday dummies (train p={tr_dow_p:.2f} > 0.10)")
-        except Exception:
-            pass
+    if not apt_train_cols:
+        apt_train_cols = ["mkt_excess"]
+    apt_train = sm.OLS(train_df["target_excess"], sm.add_constant(train_df[apt_train_cols], has_constant="add")).fit()
+    apt_attr_oos_pred = apt_train.predict(sm.add_constant(test_df[apt_train_cols], has_constant="add")).values
 
-    pruned_macro_count = 0
-    pruned_cols: list[str] = []
-    for c in apt_train_cols:
-        if c.startswith("dow_") and not keep_dow:
-            continue
-        if c.startswith("d_") and abs(_safe_float(apt_train_raw.tvalues.get(c))) < 0.85:
-            pruned_macro_count += 1
-            continue
-        pruned_cols.append(c)
-    if pruned_macro_count > 0:
-        pruned_reasons.append(f"dropped {pruned_macro_count} weak macro control(s) (|t| < 0.85)")
-    if not pruned_cols:
-        pruned_cols = ["mkt_excess"]
-
-    apt_train = sm.OLS(train_df["target_excess"], sm.add_constant(train_df[pruned_cols], has_constant="add")).fit()
-    apt_oos_pred = apt_train.predict(sm.add_constant(test_df[pruned_cols], has_constant="add")).values
-
-    # ElasticNetCV OOS APT (L1/L2 shrinkage over all active training features)
-    enet_oos = {"rmse_bps": 0.0, "oos_r2": 0.0, "hit_rate_pct": 50.0}
+    enet_attr_oos = _oos_metrics(test_df["target_excess"].values, apt_attr_oos_pred)
     try:
         scaler_e = StandardScaler()
-        X_e_tr = scaler_e.fit_transform(train_df[apt_train_cols].values)
-        X_e_te = scaler_e.transform(test_df[apt_train_cols].values)
         enet = ElasticNetCV(l1_ratio=[0.1, 0.5, 0.85], cv=5, random_state=42, max_iter=3000).fit(
-            X_e_tr, train_df["target_excess"].values
+            scaler_e.fit_transform(train_df[apt_train_cols].values), train_df["target_excess"].values
         )
-        enet_pred = enet.predict(X_e_te)
-        enet_oos = _oos_metrics(test_df["target_excess"].values, enet_pred)
+        enet_attr_oos = _oos_metrics(test_df["target_excess"].values, enet.predict(scaler_e.transform(test_df[apt_train_cols].values)))
     except Exception:
         pass
 
-    # Upgrade #3: Rolling 120-Day Time-Varying Betas & Adaptive Rolling OOS APT
+    # Rolling 120-day time-varying attribution betas
     roll_win = min(120, max(45, len(df) // 4))
     roll_cols = [c for c in ("mkt_excess", "input_ret", "output_ret") if c in df.columns and df[c].std() > 1e-10]
     rolling_betas: list[dict[str, Any]] = []
@@ -414,7 +734,7 @@ def run_capm_and_apt(
             except Exception:
                 continue
 
-    rolling_oos_pred = np.copy(apt_oos_pred)
+    rolling_attr_pred = np.copy(apt_attr_oos_pred)
     if roll_cols and split_idx >= roll_win:
         preds_r = []
         for idx_r in range(split_idx, len(df)):
@@ -424,52 +744,65 @@ def run_capm_and_apt(
                 x_row = np.array([1.0] + [float(df.iloc[idx_r][c]) for c in roll_cols])
                 preds_r.append(float(np.dot(rfit.params.values, x_row)))
             except Exception:
-                preds_r.append(float(apt_oos_pred[idx_r - split_idx]))
-        rolling_oos_pred = np.array(preds_r)
+                preds_r.append(float(apt_attr_oos_pred[idx_r - split_idx]))
+        rolling_attr_pred = np.array(preds_r)
 
     y_test = test_df["target_excess"].values
-    capm_oos = _oos_metrics(y_test, capm_oos_pred)
-    apt_oos = _oos_metrics(y_test, apt_oos_pred)
-    rolling_oos = _oos_metrics(y_test, rolling_oos_pred)
+    capm_oos = _oos_metrics(y_test, capm_attr_oos_pred)
+    apt_oos = _oos_metrics(y_test, apt_attr_oos_pred)
+    rolling_oos = _oos_metrics(y_test, rolling_attr_pred)
 
-    # Combined in-sample + OOS implied predictions for chart
-    capm_full_pred = np.concatenate([capm_train.fittedvalues.values, capm_oos_pred])
-    apt_full_pred = np.concatenate([apt_train.fittedvalues.values, apt_oos_pred])
-    rolling_full_pred = np.concatenate([apt_train.fittedvalues.values, rolling_oos_pred])
+    apt_full_pred = np.concatenate([apt_train.fittedvalues.values, apt_attr_oos_pred])
+    rolling_full_pred = np.concatenate([apt_train.fittedvalues.values, rolling_attr_pred])
+    capm_full_pred = np.concatenate([capm_train.fittedvalues.values, capm_attr_oos_pred])
 
-    price_series = _reconstruct_price_path(
-        df.index, df["close"].values, apt_full_pred, rf_daily, split_idx
-    )
-    rolling_price_series = _reconstruct_price_path(
-        df.index, df["close"].values, rolling_full_pred, rf_daily, split_idx
-    )
-    capm_price_series = _reconstruct_price_path(
-        df.index, df["close"].values, capm_full_pred, rf_daily, split_idx
-    )
+    price_series = _reconstruct_attribution_paths(df.index, df["close"].values, apt_full_pred, rf_daily, split_idx)
+    rolling_price_series = _reconstruct_attribution_paths(df.index, df["close"].values, rolling_full_pred, rf_daily, split_idx)
+    capm_price_series = _reconstruct_attribution_paths(df.index, df["close"].values, capm_full_pred, rf_daily, split_idx)
 
-    # Return attribution on latest available day & trailing 30D
     last_row = X_apt.iloc[-1]
     latest_attrib = []
     for name in X_apt.columns:
         contrib_bps = _safe_float(apt_fit.params.get(name)) * _safe_float(last_row.get(name)) * 10000.0
-        latest_attrib.append(
-            {
-                "factor": name,
-                "label": labels.get(name, name),
-                "contrib_bps": round(contrib_bps, 2),
-            }
-        )
+        latest_attrib.append({"factor": name, "label": labels.get(name, name), "contrib_bps": round(contrib_bps, 2)})
 
+    # True unconditional APT intercept alpha + linear-combination HAC SE & t-stat
     avg_apt_daily_alpha = _safe_float(apt_fit.params.get("const")) + sum(
         _safe_float(apt_fit.params.get(c)) * float(df[c].mean()) for c in active_dow
+    )
+    apt_alpha_t_stat = _safe_float(apt_fit.tvalues.get("const"))
+    apt_alpha_p_value = _safe_float(apt_fit.pvalues.get("const"), 1.0)
+    try:
+        w_vec = np.zeros(len(X_apt.columns))
+        col_list = list(X_apt.columns)
+        w_vec[col_list.index("const")] = 1.0
+        for c in active_dow:
+            w_vec[col_list.index(c)] = float(df[c].mean())
+        cov_mat = apt_fit.cov_params().values
+        se_alpha = float(np.sqrt(max(1e-18, float(w_vec @ cov_mat @ w_vec))))
+        apt_alpha_t_stat = avg_apt_daily_alpha / se_alpha
+        apt_alpha_p_value = float(2.0 * (1.0 - stats.t.cdf(abs(apt_alpha_t_stat), df=max(1, int(apt_fit.df_resid)))))
+    except Exception:
+        pass
+
+    # 3. Mode 2: Strictly Causal Forecast Engine (t-1 -> t Expanding Walk-Forward)
+    causal_forecast = _run_causal_expanding_forecast(
+        df=df,
+        frames=frames or {},
+        inputs=inputs or [],
+        outputs=outputs or [],
+        include_macro=include_macro,
     )
 
     return {
         "n_obs": int(len(df)),
         "split_date": df.index[split_idx].strftime("%Y-%m-%d") if split_idx < len(df) else df.index[-1].strftime("%Y-%m-%d"),
-        "oos_pred_series": [round(float(x), 7) for x in apt_oos_pred],
+        "ex_post_attr_oos_pred": [round(float(x), 7) for x in apt_attr_oos_pred],
+        "attribution_mode_note": "Mode 1 (Explain Today): Same-day NSE factors with cross-border feeds lagged < t. Measures factor attribution, not predictive power.",
         "capm": {
             "alpha_ann_pct": round(_safe_float(capm_fit.params.get("const")) * 252 * 100, 2),
+            "alpha_t_stat": round(_safe_float(capm_fit.tvalues.get("const")), 3),
+            "alpha_p_value": round(_safe_float(capm_fit.pvalues.get("const"), 1.0), 4),
             "beta_market": round(_safe_float(capm_fit.params.get("mkt_excess")), 4),
             "beta_t_stat": round(_safe_float(capm_fit.tvalues.get("mkt_excess")), 3),
             "beta_p_value": round(_safe_float(capm_fit.pvalues.get("mkt_excess"), 1.0), 4),
@@ -479,6 +812,8 @@ def run_capm_and_apt(
         },
         "apt": {
             "alpha_ann_pct": round(avg_apt_daily_alpha * 252 * 100, 2),
+            "alpha_t_stat": round(float(apt_alpha_t_stat), 3),
+            "alpha_p_value": round(float(apt_alpha_p_value), 4),
             "r2": round(_safe_float(apt_fit.rsquared), 4),
             "adj_r2": round(_safe_float(apt_fit.rsquared_adj), 4),
             "aic": round(_safe_float(apt_fit.aic), 1),
@@ -486,12 +821,12 @@ def run_capm_and_apt(
             "f_stat": round(_safe_float(apt_fit.fvalue), 2),
             "f_pvalue": round(_safe_float(apt_fit.f_pvalue, 1.0), 4),
             "oos": apt_oos,
-            "elasticnet_oos": enet_oos,
+            "elasticnet_oos": enet_attr_oos,
             "rolling_oos": rolling_oos,
-            "pruned_oos_note": "; ".join(pruned_reasons) if pruned_reasons else "Retained all active training factors.",
             "coefficients": coef_rows,
             "latest_attribution_bps": latest_attrib,
         },
+        "causal_forecast": causal_forecast,
         "rolling_window_days": roll_win,
         "rolling_betas": rolling_betas,
         "day_of_week_test": dow_test,
@@ -499,9 +834,8 @@ def run_capm_and_apt(
         "price_series": [
             {
                 **p,
-                "capm_one_step_implied": capm_price_series[i]["one_step_implied"],
-                "capm_oos_implied": capm_price_series[i]["oos_cumulative_implied"],
-                "rolling_oos_implied": rolling_price_series[i]["oos_cumulative_implied"],
+                "capm_attr_one_step": capm_price_series[i]["attr_one_step"],
+                "rolling_attr_path": rolling_price_series[i]["attr_oos_path"],
             }
             for i, p in enumerate(price_series)
         ],
@@ -528,11 +862,7 @@ def compute_individual_peer_betas(
         seen.add((role, sym))
         peer_ret = returns_df[sym].reindex(df.index)
         sub = pd.DataFrame(
-            {
-                "y": df["target_excess"],
-                "mkt": df["mkt_excess"],
-                "peer": peer_ret,
-            }
+            {"y": df["target_excess"], "mkt": df["mkt_excess"], "peer": peer_ret}
         ).dropna()
         if len(sub) < 40 or sub["peer"].std() <= 1e-10:
             continue

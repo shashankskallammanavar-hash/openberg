@@ -30,6 +30,7 @@ export default function HomePage() {
   const [period, setPeriod] = useState("3y");
   const [includeMacro, setIncludeMacro] = useState(true);
   const [rfAnnual, setRfAnnual] = useState(0.067);
+  const [snapshotOnly, setSnapshotOnly] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("terminal");
 
   const [bundle, setBundle] = useState<TerminalBundle | null>(null);
@@ -78,6 +79,7 @@ export default function HomePage() {
             rf: rfAnnual,
             includeMacro,
             refresh: forceRefresh,
+            snapshotOnly: forceRefresh ? false : snapshotOnly,
           }),
           fetchMacroTape(forceRefresh),
         ]);
@@ -92,7 +94,7 @@ export default function HomePage() {
         setLoading(false);
       }
     },
-    [ticker, period, rfAnnual, includeMacro]
+    [ticker, period, rfAnnual, includeMacro, snapshotOnly]
   );
 
   useEffect(() => {
@@ -142,7 +144,13 @@ export default function HomePage() {
         onToggleMacro={() => setIncludeMacro((v) => !v)}
         rfAnnual={rfAnnual}
         onRfChange={setRfAnnual}
-        onRefresh={() => loadAll(true)}
+        snapshotOnly={snapshotOnly}
+        onToggleSnapshot={() => setSnapshotOnly((v) => !v)}
+        snapshotMeta={bundle?.snapshot}
+        onRefresh={() => {
+          setSnapshotOnly(false);
+          loadAll(true);
+        }}
         loading={loading}
         macroTape={macroTape}
         macroContext={bundle?.macro_context}
@@ -189,6 +197,11 @@ export default function HomePage() {
               </span>
             )}
             <span>AS OF {bundle.quote.last_date}</span>
+            {bundle.snapshot && (
+              <span className="rounded border border-[#1C273A] bg-[#0E1522] px-1.5 py-0.5 text-[10px] text-slate-300">
+                SNAP {bundle.snapshot.id} · N={bundle.snapshot.nse_bars} NSE
+              </span>
+            )}
           </div>
         </div>
       )}

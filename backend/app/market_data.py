@@ -27,18 +27,37 @@ MACRO_TICKERS: dict[str, str] = {
 }
 
 
+def is_nse_native(ticker: str) -> bool:
+    """Return True for Indian NSE/BSE equities and indices closing at 15:30 IST."""
+    sym = ticker.strip().upper()
+    return sym.endswith(".NS") or sym.endswith(".BO") or sym in {
+        "^NSEI",
+        "^NSEBANK",
+        "^CNXIT",
+        "^INDIAVIX",
+        "^BSESN",
+    }
+
+
 def fetch_ohlcv(
-    ticker: str, period: str = "3y", force_refresh: bool = False, max_age_seconds: int = 3600
+    ticker: str,
+    period: str = "3y",
+    force_refresh: bool = False,
+    max_age_seconds: int = 3600,
+    snapshot_only: bool = False,
 ) -> pd.DataFrame:
     """Fetch daily OHLCV for a ticker, returning a DataFrame indexed by YYYY-MM-DD."""
     sym = ticker.strip().upper()
+    effective_age = 86400 * 365 if snapshot_only else max_age_seconds
     if not force_refresh:
-        cached = db.get_cached_prices(sym, period, max_age_seconds=max_age_seconds)
+        cached = db.get_cached_prices(sym, period, max_age_seconds=effective_age)
         if cached and cached.get("rows"):
             df = pd.DataFrame(cached["rows"])
             df["date"] = pd.to_datetime(df["date"])
             df = df.set_index("date").sort_index()
             return df
+    if snapshot_only:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
 
     try:
         t = yf.Ticker(sym)
@@ -88,13 +107,16 @@ def fetch_ohlcv(
 
 
 def fetch_many_ohlcv(
-    tickers: list[str], period: str = "3y", force_refresh: bool = False
+    tickers: list[str],
+    period: str = "3y",
+    force_refresh: bool = False,
+    snapshot_only: bool = False,
 ) -> dict[str, pd.DataFrame]:
     unique = list(dict.fromkeys([t.strip().upper() for t in tickers if t and t.strip()]))
     results: dict[str, pd.DataFrame] = {}
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(unique)))) as pool:
         futs = {
-            pool.submit(fetch_ohlcv, sym, period, force_refresh): sym
+            pool.submit(fetch_ohlcv, sym, period, force_refresh, 3600, snapshot_only): sym
             for sym in unique
         }
         for fut in as_completed(futs):
@@ -107,23 +129,68 @@ def fetch_many_ohlcv(
 
 
 def build_return_matrix(
-    frames: dict[str, pd.DataFrame], use_log: bool = False
+    frames: dict[str, pd.DataFrame],
+    use_log: bool = False,
+    nse_calendar_only: bool = True,
+    lag_foreign: bool = True,
 ) -> pd.DataFrame:
-    """Build aligned daily returns matrix across tickers."""
-    closes = {}
+    """Build daily returns matrix strictly on the NSE trading calendar.
+
+    - Computes returns on each ticker's own native trading calendar (never forward-filling
+      across NSE holidays, avoiding synthetic 0% return rows).
+    - When `lag_foreign=True`, non-NSE/cross-border series (US stocks, Brent, Gold,
+      Copper, ALI=F, US 10Y, INR=X) are mapped using their most recent close strictly
+      prior to NSE trading date `t` (`f_dt < t`) so post-15:30 IST moves never leak into day `t`.
+    """
+    native_rets: dict[str, pd.Series] = {}
     for sym, df in frames.items():
-        if df is not None and not df.empty and "close" in df.columns:
-            closes[sym] = df["close"]
-    if not closes:
+        if df is None or df.empty or "close" not in df.columns:
+            continue
+        s = df["close"].sort_index()
+        s = s[~s.index.duplicated(keep="last")]
+        r = np.log(s / s.shift(1)) if use_log else s.pct_change()
+        native_rets[sym] = r.dropna()
+
+    if not native_rets:
         return pd.DataFrame()
-    price_df = pd.DataFrame(closes).sort_index()
-    # Forward-fill tiny holiday gaps between cross-border markets (up to 3 days)
-    price_df = price_df.ffill(limit=3)
-    if use_log:
-        ret_df = np.log(price_df / price_df.shift(1))
+
+    if not nse_calendar_only:
+        closes = {
+            sym: df["close"].sort_index()
+            for sym, df in frames.items()
+            if df is not None and not df.empty and "close" in df.columns
+        }
+        price_df = pd.DataFrame(closes).sort_index().ffill(limit=3)
+        ret_df = np.log(price_df / price_df.shift(1)) if use_log else price_df.pct_change()
+        return ret_df.dropna(how="all")
+
+    nse_cal = None
+    if "^NSEI" in frames and frames["^NSEI"] is not None and not frames["^NSEI"].empty:
+        nse_cal = frames["^NSEI"].index.sort_values().unique()
     else:
-        ret_df = price_df.pct_change()
-    return ret_df.dropna(how="all")
+        for sym, df in frames.items():
+            if is_nse_native(sym) and df is not None and not df.empty:
+                nse_cal = df.index.sort_values().unique()
+                break
+    if nse_cal is None or len(nse_cal) == 0:
+        return pd.DataFrame()
+
+    aligned: dict[str, pd.Series] = {}
+    for sym, r_nat in native_rets.items():
+        if is_nse_native(sym) or not lag_foreign:
+            aligned[sym] = r_nat.reindex(nse_cal)
+        else:
+            mapped = pd.Series(np.nan, index=nse_cal, dtype=float)
+            f_dates = r_nat.index.sort_values()
+            for dt in nse_cal:
+                pos = int(f_dates.searchsorted(dt, side="left")) - 1
+                if pos >= 0:
+                    f_dt = f_dates[pos]
+                    if (dt - f_dt).days <= 5:
+                        mapped.loc[dt] = float(r_nat.loc[f_dt])
+            aligned[sym] = mapped
+
+    return pd.DataFrame(aligned, index=nse_cal).dropna(how="all")
 
 
 def _extract_stmt_value(df: pd.DataFrame, col: Any, candidates: tuple[str, ...]) -> float | None:
@@ -222,13 +289,20 @@ def enrich_fundamental_from_yfinance(ticker: str) -> dict[str, Any]:
     return db.get_fundamental(sym) or record
 
 
-def fetch_financial_ratios(ticker: str, force_refresh: bool = False) -> dict[str, Any]:
+def fetch_financial_ratios(
+    ticker: str,
+    force_refresh: bool = False,
+    snapshot_only: bool = False,
+) -> dict[str, Any]:
     """Fetch raw liquidity, capital, profitability, valuation & earnings momentum ratios."""
     sym = ticker.strip().upper()
     if not force_refresh:
-        cached = db.get_cached_prices(sym, "ratios", max_age_seconds=21600)
+        max_age = 86400 * 365 if snapshot_only else 21600
+        cached = db.get_cached_prices(sym, "ratios", max_age_seconds=max_age)
         if cached:
             return cached
+    if snapshot_only:
+        return {}
 
     raw: dict[str, Any] = {}
     try:

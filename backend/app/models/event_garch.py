@@ -11,6 +11,8 @@ import pandas as pd
 import statsmodels.api as sm
 from scipy import optimize, stats
 
+from .. import news_engine
+
 
 def _compute_car_bucket(
     ar_series: pd.Series, event_dates: list[pd.Timestamp], pre: int = 5, post: int = 10
@@ -103,7 +105,7 @@ def run_event_study(
     idx = ar.index
     for ev in news_events:
         try:
-            dt = pd.to_datetime(ev["published_at"])
+            dt = news_engine.effective_nse_event_date(ev["published_at"])
         except Exception:
             continue
         lbl = ev.get("sentiment_label", "Neutral")

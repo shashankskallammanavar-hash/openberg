@@ -19,6 +19,7 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
   const [fmError, setFmError] = useState<string | null>(null);
   const [scatterX, setScatterX] = useState<"median_age" | "employees" | "effective_tax_rate_pct" | "beta_mkt">("median_age");
   const [scatterY, setScatterY] = useState<"ann_return_pct" | "pe_ratio">("ann_return_pct");
+  const [showExPostBacktest, setShowExPostBacktest] = useState(false);
 
   const fmLoading = tab === "fama" && fm === null && fmError === null;
 
@@ -46,41 +47,48 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
 
   return (
     <div className="p-4 max-w-7xl mx-auto space-y-4 font-mono text-xs">
-      {/* Model Leaderboard Strip */}
-      <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-3">
-        <div className="mb-2 flex items-center justify-between">
-          <span className="flex items-center gap-1.5 font-bold text-amber-300">
+      {/* Causal Model Leaderboard Strip */}
+      <div className="rounded-lg border border-emerald-500/30 bg-[#0B111B] p-3">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 font-bold text-emerald-300">
             <Award className="h-4 w-4" />
-            80/20 WALK-FORWARD OUT-OF-SAMPLE MODEL COMPARISON ({bundle.ticker})
+            STRICTLY CAUSAL (t-1 → t) EXPANDING WALK-FORWARD FORECAST VS NAIVE ({bundle.ticker})
           </span>
           <span className="text-[11px] text-slate-400">
-            N = {capm_apt.n_obs ?? "--"} trading days · OOS split {capm_apt.split_date ?? "--"}
+            N = {capm_apt.n_obs ?? "--"} NSE days · Eval from {capm_apt.causal_forecast?.eval_start_date ?? capm_apt.split_date ?? "--"}
           </span>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 tabular-nums">
-          {leaderboard.map((m) => (
-            <div
-              key={m.model}
-              className="rounded border border-[#1D283A] bg-[#0E1522] p-2.5"
-            >
-              <div className="truncate text-[10px] text-slate-400" title={m.model}>
-                {m.model}
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 tabular-nums">
+          {leaderboard.map((m) => {
+            const r2z = m.oos_r2_vs_zero ?? m.oos_r2;
+            return (
+              <div
+                key={m.model}
+                className="rounded border border-[#1D283A] bg-[#0E1522] p-2.5"
+              >
+                <div className="truncate text-[10px] text-slate-400" title={m.model}>
+                  {m.model}
+                </div>
+                <div className="mt-1 flex items-baseline justify-between gap-1">
+                  <span
+                    className={`text-xs font-bold ${
+                      r2z > 0 ? "text-emerald-400" : "text-rose-400"
+                    }`}
+                  >
+                    R²₀ {r2z >= 0 ? "+" : ""}
+                    {r2z.toFixed(4)}
+                  </span>
+                  <span className="text-[10px] text-amber-300">
+                    {m.hit_rate_pct.toFixed(1)}/{(m.majority_base_rate_pct ?? 50).toFixed(1)}%
+                  </span>
+                </div>
+                <div className="mt-0.5 flex justify-between text-[10px] text-slate-500">
+                  <span>RMSE {m.rmse_bps.toFixed(0)}</span>
+                  <span>{m.cw_p_vs_zero !== undefined ? `CW p=${m.cw_p_vs_zero.toFixed(2)}` : ""}</span>
+                </div>
               </div>
-              <div className="mt-1 flex items-baseline justify-between">
-                <span
-                  className={`text-sm font-bold ${
-                    m.oos_r2 > 0 ? "text-emerald-400" : "text-rose-400"
-                  }`}
-                >
-                  R² {m.oos_r2.toFixed(3)}
-                </span>
-                <span className="text-[11px] text-amber-300">{m.hit_rate_pct.toFixed(1)}% hit</span>
-              </div>
-              <div className="mt-0.5 text-[10px] text-slate-500">
-                RMSE {m.rmse_bps.toFixed(1)} bps
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -121,12 +129,109 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
         <AdvisorFullPanel advisor={bundle.models.advisor} />
       )}
 
-      {/* TAB 1: CAPM vs Extended APT & Weekday */}
+      {/* TAB 1: CAPM vs Extended APT (Two Explicit Modes: Forecast Tomorrow vs Explain Today) */}
       {tab === "apt" && capm_apt.apt && capm_apt.capm && (
         <div className="space-y-4">
+          {/* MODE 2: Causal Expanding Walk-Forward Forecast & 3-Fold Stability */}
+          {capm_apt.causal_forecast?.available && (
+            <div className="rounded-lg border border-emerald-500/35 bg-[#0B111B] p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-emerald-300">
+                  MODE 2 — FORECAST TOMORROW (STRICTLY CAUSAL t-1 → t EXPANDING WALK-FORWARD)
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  NSE calendar only · Cross-border &gt;15:30 IST lagged &lt; t · Post-15:30 IST news shifted +1d
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3 tabular-nums">
+                <div className="rounded border border-[#1C273A] bg-[#0E1522] p-2.5">
+                  <div className="text-[10px] text-slate-400">CAUSAL EXPANDING RIDGE NEXT-DAY</div>
+                  <div className="mt-1 text-lg font-bold text-white">
+                    {(capm_apt.causal_forecast.next_day_ridge_bps ?? 0) >= 0 ? "+" : ""}
+                    {(capm_apt.causal_forecast.next_day_ridge_bps ?? 0).toFixed(1)} bps
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-slate-400">
+                    OLS next-day: {(capm_apt.causal_forecast.next_day_ols_bps ?? 0).toFixed(1)} bps
+                  </div>
+                </div>
+                <div className="rounded border border-[#1C273A] bg-[#0E1522] p-2.5">
+                  <div className="text-[10px] text-slate-400">OOS R² VS NAIVE BENCHMARKS</div>
+                  <div className="mt-1 text-base font-bold text-emerald-400">
+                    vs Zero: {(capm_apt.causal_forecast.ridge_oos?.oos_r2_vs_zero ?? 0) >= 0 ? "+" : ""}
+                    {(capm_apt.causal_forecast.ridge_oos?.oos_r2_vs_zero ?? 0).toFixed(4)}
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-slate-400">
+                    RMSE {capm_apt.causal_forecast.ridge_oos?.rmse_bps} vs Naive Zero {capm_apt.causal_forecast.naive_zero_oos?.rmse_bps} bps
+                  </div>
+                </div>
+                <div className="rounded border border-[#1C273A] bg-[#0E1522] p-2.5">
+                  <div className="text-[10px] text-slate-400">CLARK-WEST &amp; DIRECTIONAL EDGE</div>
+                  <div className="mt-1 text-base font-bold text-amber-300">
+                    CW t = {(capm_apt.causal_forecast.ridge_oos?.cw_stat_vs_zero ?? 0).toFixed(2)} (p={(capm_apt.causal_forecast.ridge_oos?.cw_p_vs_zero ?? 1).toFixed(3)})
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-slate-400">
+                    Hit {capm_apt.causal_forecast.ridge_oos?.hit_rate_pct}% vs Base {capm_apt.causal_forecast.ridge_oos?.majority_base_rate_pct}%
+                  </div>
+                </div>
+                <div className="rounded border border-[#1C273A] bg-[#0E1522] p-2.5">
+                  <div className="text-[10px] text-slate-400">EMPIRICAL OOS RESIDUAL BANDS</div>
+                  <div className="mt-1 text-sm font-bold text-slate-200">
+                    80%: {capm_apt.causal_forecast.residual_distribution?.q10_bps} to +{capm_apt.causal_forecast.residual_distribution?.q90_bps} bps
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-slate-400">
+                    95%: {capm_apt.causal_forecast.residual_distribution?.q025_bps} to +{capm_apt.causal_forecast.residual_distribution?.q975_bps} bps (σ={capm_apt.causal_forecast.residual_distribution?.std_bps})
+                  </div>
+                </div>
+              </div>
+
+              {(capm_apt.causal_forecast.folds?.length ?? 0) > 0 && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-[11px] tabular-nums">
+                    <thead>
+                      <tr className="border-b border-[#1C273A] text-slate-400">
+                        <th className="py-1">EXPANDING FOLD</th>
+                        <th className="py-1">EVAL WINDOW</th>
+                        <th className="py-1 text-right">N</th>
+                        <th className="py-1 text-right">OOS R² VS 0</th>
+                        <th className="py-1 text-right">HIT% VS BASE%</th>
+                        <th className="py-1 text-right">CW t-STAT</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#141D2D]">
+                      {capm_apt.causal_forecast.folds!.map((f) => (
+                        <tr key={f.fold} className="hover:bg-[#101827]">
+                          <td className="py-1 font-semibold text-slate-200">{f.fold}</td>
+                          <td className="py-1 text-slate-400">{f.start_date} → {f.end_date}</td>
+                          <td className="py-1 text-right text-slate-300">{f.n_days}</td>
+                          <td className={`py-1 text-right font-semibold ${f.oos_r2_vs_zero > 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                            {f.oos_r2_vs_zero >= 0 ? "+" : ""}
+                            {f.oos_r2_vs_zero.toFixed(4)}
+                          </td>
+                          <td className="py-1 text-right text-amber-300">
+                            {f.hit_rate_pct.toFixed(1)}% vs {f.base_rate_pct.toFixed(1)}%
+                          </td>
+                          <td className="py-1 text-right text-slate-200">
+                            {f.cw_stat_vs_zero >= 0 ? "+" : ""}
+                            {f.cw_stat_vs_zero.toFixed(2)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* MODE 1: Explain Today Attribution Header */}
+          <div className="rounded border border-amber-500/30 bg-[#0B111B] px-3 py-2 text-[11px] text-amber-200/90">
+            <strong>MODE 1 — EXPLAIN TODAY (CONTEMPORANEOUS ATTRIBUTION):</strong>{" "}
+            {capm_apt.attribution_mode_note ?? "Same-day NIFTY 50 + NSE peers with cross-border tickers lagged < t. Measures structural factor sensitivity, NOT causal forecast power."}
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-3">
-              <div className="text-[10px] text-slate-400">CLASSICAL CAPM</div>
+              <div className="text-[10px] text-slate-400">CLASSICAL CAPM (EX-POST DAY-t)</div>
               <div className="mt-1 flex items-baseline gap-3 tabular-nums">
                 <span className="text-lg font-bold text-sky-300">
                   β = {capm_apt.capm.beta_market.toFixed(3)}
@@ -136,12 +241,12 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
                 </span>
               </div>
               <div className="mt-1 text-[11px] text-slate-400 tabular-nums">
-                α (Ann.) = {capm_apt.capm.alpha_ann_pct.toFixed(2)}% · t = {capm_apt.capm.beta_t_stat}
+                α (Ann.) = {capm_apt.capm.alpha_ann_pct.toFixed(2)}% (t={capm_apt.capm.alpha_t_stat ?? "--"}) · β t={capm_apt.capm.beta_t_stat}
               </div>
             </div>
 
             <div className="rounded-lg border border-amber-500/40 bg-[#0B111B] p-3">
-              <div className="text-[10px] text-amber-400">EXTENDED SUPPLY-CHAIN APT</div>
+              <div className="text-[10px] text-amber-400">EXTENDED SUPPLY-CHAIN APT (DAY-t ATTRIBUTION)</div>
               <div className="mt-1 flex items-baseline gap-3 tabular-nums">
                 <span className="text-lg font-bold text-emerald-400">
                   R² = {(capm_apt.apt.r2 * 100).toFixed(1)}%
@@ -151,13 +256,8 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
                 </span>
               </div>
               <div className="mt-1 text-[11px] text-slate-400 tabular-nums">
-                α (Ann.) = {capm_apt.apt.alpha_ann_pct.toFixed(2)}% · F = {capm_apt.apt.f_stat} (p={capm_apt.apt.f_pvalue})
+                Uncond. α = {capm_apt.apt.alpha_ann_pct.toFixed(2)}% (t={capm_apt.apt.alpha_t_stat ?? "--"}) · F={capm_apt.apt.f_stat}
               </div>
-              {capm_apt.apt.pruned_oos_note && (
-                <div className="mt-1 text-[10px] text-amber-200/80">
-                  OOS Pruner: {capm_apt.apt.pruned_oos_note}
-                </div>
-              )}
             </div>
 
             <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-3">
@@ -278,13 +378,13 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
             </div>
             <div className="lg:col-span-4 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 space-y-2.5">
               <div className="font-semibold text-amber-300">
-                OOS GENERALIZATION UPGRADES (80/20 SPLIT)
+                EX-POST DAY-t ATTRIBUTION FIT (80/20 SPLIT · NOT FORECAST)
               </div>
               {[
-                { label: "Pruned Supply-Chain APT", oos: capm_apt.apt.oos, accent: "text-violet-300" },
-                { label: "ElasticNet APT (L1/L2)", oos: capm_apt.apt.elasticnet_oos, accent: "text-sky-300" },
-                { label: `Adaptive Rolling APT (${capm_apt.rolling_window_days ?? 120}D)`, oos: capm_apt.apt.rolling_oos, accent: "text-teal-300" },
-                { label: "CAPM Baseline", oos: capm_apt.capm.oos, accent: "text-slate-300" },
+                { label: "Extended Supply-Chain APT (t)", oos: capm_apt.apt.oos, accent: "text-violet-300" },
+                { label: "ElasticNet Attribution (t)", oos: capm_apt.apt.elasticnet_oos, accent: "text-sky-300" },
+                { label: `Rolling ${capm_apt.rolling_window_days ?? 120}D Attribution (t)`, oos: capm_apt.apt.rolling_oos, accent: "text-teal-300" },
+                { label: "CAPM Attribution (t)", oos: capm_apt.capm.oos, accent: "text-slate-300" },
               ]
                 .filter((row) => row.oos != null)
                 .map((row) => (
@@ -701,60 +801,38 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
         </div>
       )}
 
-      {/* TAB 5: XGBOOST + SHAP */}
+      {/* TAB 5: XGBOOST + SHAP (CAUSAL NEXT-DAY VS EX-POST ATTRIBUTION) */}
       {tab === "shap" && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="space-y-4">
           {!ml_shap.available ? (
-            <div className="lg:col-span-12 rounded-lg border border-[#1C273A] bg-[#0B111B] p-6 text-center text-slate-400">
+            <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-6 text-center text-slate-400">
               {ml_shap.reason}
             </div>
           ) : (
             <>
-              <div className="lg:col-span-6 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 space-y-2.5">
-                <div className="font-semibold text-amber-300">
-                  GLOBAL TREESHAP FEATURE IMPORTANCE (MEAN |SHAP| IN BPS)
-                </div>
-                <div className="space-y-1.5 tabular-nums">
-                  {(ml_shap.global_importance ?? []).map((f) => {
-                    const maxVal = Math.max(1, ml_shap.global_importance?.[0]?.mean_abs_shap_bps ?? 1);
-                    const pct = (f.mean_abs_shap_bps / maxVal) * 100;
-                    return (
-                      <div key={f.feature} className="grid grid-cols-12 items-center gap-2 text-[11px]">
-                        <span className="col-span-6 truncate text-slate-300">{f.label}</span>
-                        <div className="col-span-4 h-2.5 rounded bg-[#070B12] overflow-hidden">
-                          <div className="h-full bg-amber-400" style={{ width: `${Math.max(3, pct)}%` }} />
-                        </div>
-                        <span className="col-span-2 text-right text-amber-300">
-                          {f.mean_abs_shap_bps.toFixed(1)}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="lg:col-span-6 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-violet-300">
-                    LATEST DAY WATERFALL ({ml_shap.latest_date})
+              <div className="rounded-lg border border-emerald-500/35 bg-[#0B111B] p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-300">
+                    MODE 2 — NEXT-SESSION CAUSAL XGBOOST FORECAST (t+1 FROM FINALIZED t FEATURES)
                   </span>
                   <span className="text-slate-300 tabular-nums">
-                    Base {ml_shap.base_value_bps?.toFixed(1)} → Pred{" "}
-                    <strong className="text-white">{ml_shap.latest_pred_bps?.toFixed(1)} bps</strong>
+                    Causal Ridge={ml_shap.causal_next_day_ridge_bps?.toFixed(1)} bps · Causal XGBoost=
+                    <strong className="text-white ml-1">{ml_shap.causal_next_day_xgb_bps?.toFixed(1)} bps</strong>
                   </span>
                 </div>
-                <div className="space-y-1.5 tabular-nums">
-                  {(ml_shap.latest_waterfall ?? []).map((w) => {
+                <div className="text-[10px] text-slate-400 tabular-nums">
+                  Expanding Walk-Forward Causal XGBoost OOS: R² vs 0 = {(ml_shap.xgboost_oos?.oos_r2_vs_zero ?? 0).toFixed(4)} · Hit{" "}
+                  {ml_shap.xgboost_oos?.hit_rate_pct}% vs Base {ml_shap.xgboost_oos?.majority_base_rate_pct}% · CW p={ml_shap.xgboost_oos?.cw_p_vs_zero?.toFixed(3)}
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 tabular-nums">
+                  {(ml_shap.causal_waterfall ?? []).slice(0, 8).map((w) => {
                     const pos = w.shap_bps >= 0;
-                    const pct = Math.min(100, Math.abs(w.shap_bps) * 2.5);
+                    const pct = Math.min(100, Math.abs(w.shap_bps) * 4.0);
                     return (
                       <div key={w.feature} className="grid grid-cols-12 items-center gap-2 text-[11px]">
                         <span className="col-span-6 truncate text-slate-300">{w.label}</span>
                         <div className="col-span-4 h-2.5 rounded bg-[#070B12] overflow-hidden">
-                          <div
-                            className={`h-full ${pos ? "bg-emerald-500" : "bg-rose-500"}`}
-                            style={{ width: `${Math.max(3, pct)}%` }}
-                          />
+                          <div className={`h-full ${pos ? "bg-emerald-500" : "bg-rose-500"}`} style={{ width: `${Math.max(3, pct)}%` }} />
                         </div>
                         <span className={`col-span-2 text-right ${pos ? "text-emerald-400" : "text-rose-400"}`}>
                           {pos ? "+" : ""}
@@ -763,6 +841,64 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
                       </div>
                     );
                   })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div className="lg:col-span-6 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 space-y-2.5">
+                  <div className="font-semibold text-amber-300">
+                    MODE 1 — DAY-t GLOBAL TREESHAP ATTRIBUTION (EX-POST EXPLAINABILITY)
+                  </div>
+                  <div className="space-y-1.5 tabular-nums">
+                    {(ml_shap.global_importance ?? []).map((f) => {
+                      const maxVal = Math.max(1, ml_shap.global_importance?.[0]?.mean_abs_shap_bps ?? 1);
+                      const pct = (f.mean_abs_shap_bps / maxVal) * 100;
+                      return (
+                        <div key={f.feature} className="grid grid-cols-12 items-center gap-2 text-[11px]">
+                          <span className="col-span-6 truncate text-slate-300">{f.label}</span>
+                          <div className="col-span-4 h-2.5 rounded bg-[#070B12] overflow-hidden">
+                            <div className="h-full bg-amber-400" style={{ width: `${Math.max(3, pct)}%` }} />
+                          </div>
+                          <span className="col-span-2 text-right text-amber-300">
+                            {f.mean_abs_shap_bps.toFixed(1)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="lg:col-span-6 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-violet-300">
+                      DAY-t ATTRIBUTION WATERFALL ({ml_shap.latest_date} · EX-POST)
+                    </span>
+                    <span className="text-slate-300 tabular-nums">
+                      Base {ml_shap.base_value_bps?.toFixed(1)} → Attr Fit{" "}
+                      <strong className="text-white">{ml_shap.latest_attr_pred_bps?.toFixed(1)} bps</strong>
+                    </span>
+                  </div>
+                  <div className="space-y-1.5 tabular-nums">
+                    {(ml_shap.latest_waterfall ?? []).map((w) => {
+                      const pos = w.shap_bps >= 0;
+                      const pct = Math.min(100, Math.abs(w.shap_bps) * 2.5);
+                      return (
+                        <div key={w.feature} className="grid grid-cols-12 items-center gap-2 text-[11px]">
+                          <span className="col-span-6 truncate text-slate-300">{w.label}</span>
+                          <div className="col-span-4 h-2.5 rounded bg-[#070B12] overflow-hidden">
+                            <div
+                              className={`h-full ${pos ? "bg-emerald-500" : "bg-rose-500"}`}
+                              style={{ width: `${Math.max(3, pct)}%` }}
+                            />
+                          </div>
+                          <span className={`col-span-2 text-right ${pos ? "text-emerald-400" : "text-rose-400"}`}>
+                            {pos ? "+" : ""}
+                            {w.shap_bps.toFixed(1)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             </>
@@ -818,6 +954,12 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
                   </div>
                 </div>
               </div>
+
+              {macro_apt.low_dof_warning && (
+                <div className="rounded border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  <strong>LOW-DOF NOTE:</strong> {macro_apt.low_dof_warning}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                 <div className="lg:col-span-7 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 overflow-x-auto">
@@ -882,22 +1024,32 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
               <div className="lg:col-span-7 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-amber-300">
-                    WALK-FORWARD EQUITY CURVE (BASE = 100 · NET OF {backtest.cost_bps} BPS NSE COSTS)
+                    CAUSAL WALK-FORWARD EQUITY CURVE (BASE = 100 · NET OF {backtest.cost_bps} BPS NSE COSTS)
                   </span>
-                  <span className="text-[10px] text-slate-400">
-                    {backtest.start_date} → {backtest.end_date} ({backtest.n_days} days)
-                  </span>
+                  <div className="flex items-center gap-3 text-[10px] text-slate-400">
+                    <span>{backtest.start_date} → {backtest.end_date} ({backtest.n_days} days)</span>
+                    {backtest.ex_post_benchmark && (
+                      <label className="flex items-center gap-1 cursor-pointer text-violet-300">
+                        <input
+                          type="checkbox"
+                          checked={showExPostBacktest}
+                          onChange={(e) => setShowExPostBacktest(e.target.checked)}
+                          className="accent-violet-400"
+                        />
+                        <span>Show Ex-Post Attribution Ceiling</span>
+                      </label>
+                    )}
+                  </div>
                 </div>
-                <BacktestEquitySvg curve={backtest.equity_curve ?? []} />
+                <BacktestEquitySvg curve={backtest.equity_curve ?? []} showExPost={showExPostBacktest} />
                 <p className="text-[10px] text-slate-400">
-                  <strong>Causal T-1 Signal</strong> uses only prior-close inputs/outputs/momentum/news + weekday dummies (zero look-ahead).{" "}
-                  <strong>APT Factor-Timing</strong> conditions on contemporaneous Market/Supply-Chain returns as an ex-post factor replication ceiling.
+                  <strong>Causal T-1 Signal</strong> uses only expanding pre-open t-1 features (zero look-ahead), evaluated net of 10 bps transaction costs with excess-of-Rf ({backtest.rf_annual_pct ?? 6.7}%) Sharpe.
                 </p>
               </div>
 
-              <div className="lg:col-span-5 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 overflow-x-auto">
-                <div className="mb-2 font-semibold text-amber-300">
-                  OUT-OF-SAMPLE STRATEGY PERFORMANCE
+              <div className="lg:col-span-5 rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 overflow-x-auto space-y-3">
+                <div className="font-semibold text-amber-300">
+                  CAUSAL STRATEGY PERFORMANCE (SHARPE EXCESS OF Rf)
                 </div>
                 <table className="w-full text-left text-[11px] tabular-nums">
                   <thead>
@@ -924,6 +1076,14 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
                     ))}
                   </tbody>
                 </table>
+                {showExPostBacktest && backtest.ex_post_benchmark && (
+                  <div className="rounded border border-violet-500/30 bg-violet-500/10 p-2 text-[10px] text-violet-200 tabular-nums">
+                    <strong>Ex-Post Attribution Ceiling (Non-Tradeable, Realized Day-t):</strong>{" "}
+                    Tot {backtest.ex_post_benchmark.total_return_pct >= 0 ? "+" : ""}
+                    {backtest.ex_post_benchmark.total_return_pct.toFixed(1)}% · Sharpe {backtest.ex_post_benchmark.sharpe.toFixed(2)} · MaxDD{" "}
+                    {backtest.ex_post_benchmark.max_drawdown_pct.toFixed(1)}%
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1065,19 +1225,24 @@ function MacroHistorySvg({
 
 function BacktestEquitySvg({
   curve,
+  showExPost = false,
 }: {
   curve: NonNullable<BacktestResult["equity_curve"]>;
+  showExPost?: boolean;
 }) {
   if (!curve.length) return <div className="p-4 text-slate-500">No backtest points.</div>;
   const W = 580;
   const H = 230;
   const pad = 34;
-  const lines = [
+  const baseLines = [
     { key: "causal" as const, label: "Causal T-1 Signal (Net)", color: "#10B981", dash: undefined },
-    { key: "apt_factor" as const, label: "APT Factor-Timing (Ex-Post)", color: "#A78BFA", dash: "4 3" },
+    ...(showExPost
+      ? [{ key: "apt_ex_post" as const, label: "Ex-Post Attribution (Non-Tradeable)", color: "#A78BFA", dash: "4 3" }]
+      : []),
     { key: "buy_hold" as const, label: "Buy & Hold Target", color: "#F59E0B", dash: undefined },
     { key: "nifty" as const, label: "NIFTY 50", color: "#38BDF8", dash: undefined },
-  ].filter((l) => curve.some((c) => typeof c[l.key] === "number"));
+  ];
+  const lines = baseLines.filter((l) => curve.some((c) => typeof c[l.key] === "number"));
 
   const allY = curve.flatMap((c) =>
     lines.map((l) => Number(c[l.key] ?? 100))

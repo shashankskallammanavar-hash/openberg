@@ -4,17 +4,20 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   Command,
+  Download,
   FlaskConical,
   LayoutGrid,
+  Lock,
   Network,
   RefreshCw,
   Search,
   SlidersHorizontal,
   Database,
+  Unlock,
   X,
 } from "lucide-react";
-import type { MacroContext, MacroTapeItem, SearchResult } from "@/lib/types";
-import { searchTickers } from "@/lib/api";
+import type { MacroContext, MacroTapeItem, SearchResult, TerminalBundle } from "@/lib/types";
+import { getExportFactorPanelUrl, getExportPricesUrl, searchTickers } from "@/lib/api";
 
 export type WorkspaceTab = "terminal" | "supply" | "quant" | "simulator" | "universe";
 
@@ -30,6 +33,9 @@ interface CommandBarProps {
   onToggleMacro: () => void;
   rfAnnual: number;
   onRfChange: (rf: number) => void;
+  snapshotOnly?: boolean;
+  onToggleSnapshot?: () => void;
+  snapshotMeta?: TerminalBundle["snapshot"];
   onRefresh: () => void;
   loading: boolean;
   macroTape: MacroTapeItem[];
@@ -60,6 +66,9 @@ export default function CommandBar({
   onToggleMacro,
   rfAnnual,
   onRfChange,
+  snapshotOnly = false,
+  onToggleSnapshot,
+  snapshotMeta,
   onRefresh,
   loading,
   macroTape,
@@ -167,8 +176,10 @@ export default function CommandBar({
               </div>
             )}
             <span className="hidden xl:inline text-slate-600">|</span>
-            <span className="hidden xl:inline text-emerald-400/90">
-              LIVE YAHOO + FRED + RSS
+            <span className="hidden xl:inline text-emerald-400/90 tabular-nums">
+              {snapshotMeta
+                ? `NSE CAL · SNAP ${snapshotMeta.id}${snapshotOnly ? " (LOCKED)" : ""}`
+                : "NSE CALENDAR · IST ALIGNED"}
             </span>
           </div>
         </div>
@@ -267,6 +278,41 @@ export default function CommandBar({
                 className="w-11 bg-transparent text-right text-slate-200 focus:outline-none tabular-nums"
               />
             </label>
+
+            {onToggleSnapshot && (
+              <button
+                onClick={onToggleSnapshot}
+                title="Lock analysis strictly to cached SQLite snapshot for deterministic reproducibility"
+                className={`flex items-center gap-1 rounded border px-2 py-1 transition ${
+                  snapshotOnly
+                    ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
+                    : "border-[#1C273A] bg-[#0B111B] text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {snapshotOnly ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                <span>{snapshotOnly ? "SNAP LOCKED" : "SNAP LIVE"}</span>
+              </button>
+            )}
+
+            <a
+              href={getExportFactorPanelUrl(activeTicker, period, rfAnnual, includeMacro)}
+              download
+              title="Download NSE-aligned daily factor panel CSV (both contemporaneous t and causal t-1 columns)"
+              className="flex items-center gap-1 rounded border border-[#1C273A] bg-[#0B111B] px-2 py-1 text-slate-300 transition hover:border-amber-500/40 hover:text-amber-300"
+            >
+              <Download className="h-3 w-3" />
+              <span>FACTOR CSV</span>
+            </a>
+
+            <a
+              href={getExportPricesUrl(activeTicker, period)}
+              download
+              title="Download raw cached close prices CSV for offline replication"
+              className="hidden sm:flex items-center gap-1 rounded border border-[#1C273A] bg-[#0B111B] px-2 py-1 text-slate-400 transition hover:border-slate-500 hover:text-slate-200"
+            >
+              <Download className="h-3 w-3" />
+              <span>PRICES CSV</span>
+            </a>
 
             {activeTab === "terminal" && (
               <button

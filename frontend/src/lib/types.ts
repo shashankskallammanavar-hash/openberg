@@ -84,10 +84,10 @@ export interface CandlePoint {
   low: number;
   close: number;
   volume: number;
-  apt_implied?: number | null;
-  apt_oos_implied?: number | null;
-  rolling_oos_implied?: number | null;
-  capm_implied?: number | null;
+  attr_one_step?: number | null;
+  attr_oos_path?: number | null;
+  rolling_attr_path?: number | null;
+  capm_attr_one_step?: number | null;
 }
 
 export interface NewsItem {
@@ -123,21 +123,68 @@ export interface WeekdayStat {
 }
 
 export interface OosMetrics {
+  n_oos?: number;
   rmse_bps: number;
+  naive_zero_rmse_bps?: number;
+  naive_mean_rmse_bps?: number;
   oos_r2: number;
+  oos_r2_vs_zero?: number;
   hit_rate_pct: number;
+  majority_base_rate_pct?: number;
+  accuracy_edge_pct?: number;
+  binom_p_value?: number;
+  cw_stat_vs_zero?: number;
+  cw_p_vs_zero?: number;
+  cw_stat_vs_mean?: number;
+  cw_p_vs_mean?: number;
 }
 
 export interface LeaderboardRow extends OosMetrics {
   model: string;
 }
 
+export interface CausalForecastFold {
+  fold: string;
+  start_date: string;
+  end_date: string;
+  n_days: number;
+  oos_r2_vs_zero: number;
+  hit_rate_pct: number;
+  base_rate_pct: number;
+  cw_stat_vs_zero: number;
+}
+
+export interface CausalForecastResult {
+  available: boolean;
+  reason?: string;
+  n_eval?: number;
+  eval_start_date?: string;
+  feature_cols?: string[];
+  ols_oos?: OosMetrics;
+  ridge_oos?: OosMetrics;
+  naive_zero_oos?: OosMetrics;
+  naive_mean_oos?: OosMetrics;
+  folds?: CausalForecastFold[];
+  next_day_ridge_bps?: number;
+  next_day_ols_bps?: number;
+  residual_distribution?: {
+    std_bps: number;
+    q10_bps: number;
+    q90_bps: number;
+    q025_bps: number;
+    q975_bps: number;
+  };
+}
+
 export interface CapmAptResult {
   error?: string;
   n_obs?: number;
   split_date?: string;
+  attribution_mode_note?: string;
   capm?: {
     alpha_ann_pct: number;
+    alpha_t_stat?: number;
+    alpha_p_value?: number;
     beta_market: number;
     beta_t_stat: number;
     beta_p_value: number;
@@ -147,6 +194,8 @@ export interface CapmAptResult {
   };
   apt?: {
     alpha_ann_pct: number;
+    alpha_t_stat?: number;
+    alpha_p_value?: number;
     r2: number;
     adj_r2: number;
     aic: number;
@@ -156,10 +205,10 @@ export interface CapmAptResult {
     oos: OosMetrics;
     elasticnet_oos?: OosMetrics | null;
     rolling_oos?: OosMetrics | null;
-    pruned_oos_note?: string | null;
     coefficients: AptCoefficient[];
     latest_attribution_bps: { factor: string; label: string; contrib_bps: number }[];
   };
+  causal_forecast?: CausalForecastResult;
   rolling_window_days?: number;
   rolling_betas?: {
     date: string;
@@ -243,8 +292,18 @@ export interface MlShapResult {
   reason?: string;
   ridge_oos?: OosMetrics;
   xgboost_oos?: OosMetrics;
+  attr_ridge_oos?: OosMetrics;
+  attr_xgboost_oos?: OosMetrics;
+  causal_next_day_ridge_bps?: number;
+  causal_next_day_xgb_bps?: number;
+  causal_waterfall?: {
+    feature: string;
+    label: string;
+    shap_bps: number;
+    feature_value: number;
+  }[];
   base_value_bps?: number;
-  latest_pred_bps?: number;
+  latest_attr_pred_bps?: number;
   latest_date?: string;
   global_importance?: { feature: string; label: string; mean_abs_shap_bps: number }[];
   latest_waterfall?: {
@@ -283,14 +342,16 @@ export interface BacktestResult {
   available: boolean;
   reason?: string;
   cost_bps?: number;
+  rf_annual_pct?: number;
   start_date?: string;
   end_date?: string;
   n_days?: number;
   strategies?: BacktestStrategy[];
+  ex_post_benchmark?: BacktestStrategy | null;
   equity_curve?: {
     date: string;
     causal: number;
-    apt_factor?: number;
+    apt_ex_post?: number;
     buy_hold: number;
     nifty: number;
   }[];
@@ -300,15 +361,34 @@ export interface AdvisorPillar {
   name: string;
   signal: "Bullish" | "Neutral" | "Bearish";
   score: number;
+  unit?: string;
+  mode?: string;
   rationale: string;
 }
 
 export interface AdvisorResult {
   verdict: string;
   action_tone: "positive" | "neutral" | "negative";
+  has_causal_edge?: boolean;
   composite_score: number;
   confidence_pct: number;
   headline: string;
+  forecast?: {
+    model_name: string;
+    expected_next_day_bps: number;
+    band_1d_80_low_bps: number;
+    band_1d_80_high_bps: number;
+    band_1d_95_low_bps: number;
+    band_1d_95_high_bps: number;
+    oos_r2_vs_zero: number;
+    oos_r2_vs_mean: number;
+    hit_rate_pct: number;
+    majority_base_rate_pct: number;
+    accuracy_edge_pct: number;
+    cw_stat_vs_zero: number;
+    cw_p_vs_zero: number;
+    binom_p_value: number;
+  };
   sizing?: {
     allocation_tier: string;
     cond_vol_ann_pct: number;
@@ -353,6 +433,8 @@ export interface MacroAptResult {
   available: boolean;
   reason?: string;
   n_months?: number;
+  active_repo_change_months?: number;
+  low_dof_warning?: string;
   start_month?: string;
   end_month?: string;
   r2?: number;
@@ -388,6 +470,15 @@ export interface TerminalBundle {
   period: string;
   rf_annual: number;
   include_macro: boolean;
+  snapshot?: {
+    id: string;
+    locked: boolean;
+    nse_bars: number;
+    last_nse_date: string;
+    news_count: number;
+    macro_month: string;
+    calendar_mode: string;
+  };
   quote: {
     price: number;
     change_pct: number;
@@ -409,6 +500,8 @@ export interface TerminalBundle {
   news: NewsItem[];
   models: {
     leaderboard: LeaderboardRow[];
+    causal_leaderboard?: LeaderboardRow[];
+    attribution_leaderboard?: LeaderboardRow[];
     advisor?: AdvisorResult;
     capm_apt: CapmAptResult;
     macro_apt?: MacroAptResult;

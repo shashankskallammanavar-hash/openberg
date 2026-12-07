@@ -1,8 +1,18 @@
-"""Quantitative Investment Signal & Decision Brief Synthesizer.
-Evaluates Extended APT valuation vs spot, Supply-Chain lead-lag spillover (VAR),
-XGBoost/SHAP near-term return forecast, News & Event-Study CAR momentum,
-GJR-GARCH-X volatility/weekday timing, and Tax/Workforce fundamentals to produce
-a transparent, model-grounded investment stance (for research only)."""
+"""Calibrated Causal Forecast & Risk Brief Synthesizer.
+
+Design principles (addressing quantitative audit):
+1. Directional forecasts & error bands come STRICTLY from causal t-1 -> t expanding
+   walk-forward models (`Causal APT OLS`, `Causal Ridge`, `Causal XGBoost`) and VAR(p).
+   Contemporaneous Day-t attribution R^2 and static benchmark characteristics (median age,
+   headcount, effective tax rate, GARCH vol) do NOT inflate directional scores or confidence.
+2. Confidence is calibrated strictly from causal out-of-sample directional accuracy edge
+   above the majority-class base rate + Clark-West nested significance against naive zero.
+3. Uncalibrated point sums are replaced by a consensus next-day point forecast (bps) and
+   empirical 80% / 95% OOS residual prediction bands.
+4. Volatility (GJR-GARCH-X) feeds ONLY position sizing and VaR, never trade direction.
+5. Structural/Cross-Sectional panels (Financial Ratios, Macro Regime, Contemporaneous Day-t
+   Attribution, Workforce/Tax Provenance) are presented transparently in their own scale.
+"""
 
 from __future__ import annotations
 
@@ -31,309 +41,94 @@ def generate_investment_suggestion(
     ratios_res: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     spot = float(quote.get("price") or 0.0)
-    pillars: list[dict[str, Any]] = []
 
-    # 1. Factor Valuation & Alpha (CAPM / Extended APT)
     apt = capm_apt.get("apt") or {}
     capm = capm_apt.get("capm") or {}
-    apt_oos = apt.get("oos") or {}
-    capm_oos = capm.get("oos") or {}
-    price_series = capm_apt.get("price_series") or []
-    oos_fair = None
-    if price_series:
-        oos_fair = price_series[-1].get("oos_cumulative_implied")
+    causal = capm_apt.get("causal_forecast") or {}
+    ridge_oos = causal.get("ridge_oos") or {}
+    ols_oos = causal.get("ols_oos") or {}
+    ml_ridge_oos = ml_shap.get("ridge_oos") or {}
+    ml_xgb_oos = ml_shap.get("xgboost_oos") or {}
+    res_dist = causal.get("residual_distribution") or {}
 
-    alpha_ann = float(apt.get("alpha_ann_pct") or 0.0)
-    oos_gap_pct = ((float(oos_fair) / spot) - 1.0) * 100.0 if (oos_fair and spot > 0) else 0.0
-    apt_r2_oos = float(apt_oos.get("oos_r2") or 0.0)
+    # 1. Causal Next-Session Point Forecast (consensus of t-1 causal models only)
+    next_ridge = causal.get("next_day_ridge_bps")
+    next_ols = causal.get("next_day_ols_bps")
+    next_xgb = ml_shap.get("causal_next_day_xgb_bps") if ml_shap.get("available") else None
+    valid_forecasts = [float(x) for x in (next_ridge, next_xgb) if x is not None and np.isfinite(x)]
+    if not valid_forecasts and next_ols is not None:
+        valid_forecasts = [float(next_ols)]
+    expected_next_bps = round(float(np.mean(valid_forecasts)), 1) if valid_forecasts else 0.0
 
-    # Positive alpha + model fair value above spot (or not wildly overextended)
-    val_score = _clip(alpha_ann * 1.1 + _clip(oos_gap_pct, -15.0, 15.0) * 1.4, -25.0, 25.0)
-    if val_score >= 7:
-        val_sig = "Bullish"
-    elif val_score <= -7:
-        val_sig = "Bearish"
-    else:
-        val_sig = "Neutral"
-    pillars.append(
-        {
-            "name": "APT Factor Valuation & Alpha",
-            "signal": val_sig,
-            "score": round(val_score, 1),
-            "rationale": (
-                f"Annualized APT alpha is {alpha_ann:+.1f}% (CAPM β={capm.get('beta_market', '--')}). "
-                + (
-                    f"APT OOS implied path sits at ₹{float(oos_fair):,.1f} ({oos_gap_pct:+.1f}% vs spot ₹{spot:,.1f})."
-                    if oos_fair
-                    else "Insufficient OOS price path."
-                )
-            ),
-        }
-    )
+    # Empirical OOS error band from causal Ridge expanding walk-forward residuals
+    q10_bps = float(res_dist.get("q10_bps") or -140.0)
+    q90_bps = float(res_dist.get("q90_bps") or 140.0)
+    q025_bps = float(res_dist.get("q025_bps") or -250.0)
+    q975_bps = float(res_dist.get("q975_bps") or 250.0)
+    resid_std_bps = float(res_dist.get("std_bps") or 130.0)
 
-    # 2. Supply-Chain Spillover (Inputs + Outputs + VAR Granger Causality)
-    coef_map = {c["factor"]: c for c in apt.get("coefficients", [])}
-    beta_in = float((coef_map.get("input_ret") or {}).get("beta") or 0.0)
-    beta_out = float((coef_map.get("output_ret") or {}).get("beta") or 0.0)
+    band_1d_80_low_bps = round(expected_next_bps + q10_bps, 1)
+    band_1d_80_high_bps = round(expected_next_bps + q90_bps, 1)
+    band_1d_95_low_bps = round(expected_next_bps + q025_bps, 1)
+    band_1d_95_high_bps = round(expected_next_bps + q975_bps, 1)
 
-    inputs = supply_chain.get("inputs") or []
-    outputs = supply_chain.get("outputs") or []
-
-    def _wavg_1m(peers: list[dict[str, Any]]) -> float:
-        vals = [(float(p["chg_1m_pct"]), float(p.get("weight") or 1.0)) for p in peers if p.get("chg_1m_pct") is not None]
-        if not vals:
-            return 0.0
-        wsum = sum(w for _, w in vals)
-        return sum(v * w for v, w in vals) / wsum if wsum > 0 else 0.0
-
-    in_1m = _wavg_1m(inputs)
-    out_1m = _wavg_1m(outputs)
-    sc_implied_momentum = beta_in * in_1m + beta_out * out_1m
-
-    granger_hits = [
-        c["pair"]
-        for c in (var_res.get("causality") or [])
-        if c.get("effect") == "target_ret" and c.get("significant_10pct")
+    # Best causal model OOS calibration vs majority base rate & Clark-West benchmark
+    causal_candidates = [
+        ("Causal Expanding Ridge", ridge_oos),
+        ("Causal APT OLS (t-1)", ols_oos),
+        ("Causal XGBoost (t-1)", ml_xgb_oos),
+        ("Causal ML Ridge (t-1)", ml_ridge_oos),
     ]
-    irf_list = var_res.get("irf") or []
-    irf_5d = 0.0
-    if len(irf_list) > 5:
-        irf_5d = float(irf_list[5].get("input_ret_cum_bps", 0.0)) + float(irf_list[5].get("output_ret_cum_bps", 0.0))
-
-    sc_score = _clip(sc_implied_momentum * 4.5 + np.sign(irf_5d) * min(5.0, abs(irf_5d) / 15.0), -25.0, 25.0)
-    sc_sig = "Bullish" if sc_score >= 5 else ("Bearish" if sc_score <= -5 else "Neutral")
-    pillars.append(
-        {
-            "name": "Supply-Chain Momentum (Inputs & Outputs)",
-            "signal": sc_sig,
-            "score": round(sc_score, 1),
-            "rationale": (
-                f"1M Input basket {in_1m:+.1f}% (β={beta_in:+.2f}), Output basket {out_1m:+.1f}% (β={beta_out:+.2f}); "
-                + (
-                    f"VAR Granger spillover detected ({', '.join(granger_hits)})."
-                    if granger_hits
-                    else "No strong multi-day VAR Granger lag (priced largely same-day)."
-                )
-            ),
-        }
-    )
-
-    # 3. ML / XGBoost Forecast & Out-of-Sample Model Quality
-    ml_pred_bps = float(ml_shap.get("latest_pred_bps") or 0.0) if ml_shap.get("available") else 0.0
-    apt_hit = float(apt_oos.get("hit_rate_pct") or 50.0)
-    beats_capm = apt_r2_oos > float(capm_oos.get("oos_r2") or 0.0)
-    ml_score = _clip(ml_pred_bps * 0.45 + (apt_hit - 50.0) * 0.35, -20.0, 20.0)
-    ml_sig = "Bullish" if ml_score >= 5 else ("Bearish" if ml_score <= -5 else "Neutral")
-    pillars.append(
-        {
-            "name": "Out-of-Sample & XGBoost Signal",
-            "signal": ml_sig,
-            "score": round(ml_score, 1),
-            "rationale": (
-                f"APT OOS R²={apt_r2_oos:.3f} ({apt_hit:.1f}% directional hit rate; "
-                f"{'outperforms' if beats_capm else 'trails'} CAPM OOS R²={float(capm_oos.get('oos_r2') or 0.0):.3f}). "
-                f"Latest XGBoost next-day tilt: {ml_pred_bps:+.1f} bps."
-            ),
-        }
-    )
-
-    # 4. News Sentiment & Event-Study Drift
-    recent_news = news[:20]
-    if recent_news:
-        avg_sent = float(np.mean([float(n.get("sentiment_score") or 0.0) for n in recent_news]))
-        good_n = sum(1 for n in recent_news if n.get("sentiment_label") == "Good")
-        bad_n = sum(1 for n in recent_news if n.get("sentiment_label") == "Bad")
+    available_evals = [(name, d) for name, d in causal_candidates if isinstance(d, dict) and d.get("n_oos", 0) >= 10]
+    if available_evals:
+        best_name, best_eval = max(available_evals, key=lambda pair: float(pair[1].get("oos_r2_vs_zero") or -9.0))
     else:
-        avg_sent, good_n, bad_n = 0.0, 0, 0
+        best_name, best_eval = ("Causal Expanding Ridge", ridge_oos)
 
-    buckets = (event_study or {}).get("buckets") or {}
-    good_car = (buckets.get("Good News") or {}).get("car_0_3_pct")
-    bad_car = (buckets.get("Bad News") or {}).get("car_0_3_pct")
+    causal_r2_zero = float(best_eval.get("oos_r2_vs_zero") or 0.0)
+    causal_r2_mean = float(best_eval.get("oos_r2") or 0.0)
+    hit_pct = float(best_eval.get("hit_rate_pct") or 50.0)
+    base_pct = float(best_eval.get("majority_base_rate_pct") or 50.0)
+    acc_edge_pct = round(hit_pct - base_pct, 1)
+    cw_stat = float(best_eval.get("cw_stat_vs_zero") or 0.0)
+    cw_p = float(best_eval.get("cw_p_vs_zero") or 1.0)
+    binom_p = float(best_eval.get("binom_p_value") or 1.0)
 
-    news_score_pts = _clip(avg_sent * 45.0, -20.0, 20.0)
-    news_sig = "Bullish" if news_score_pts >= 5 else ("Bearish" if news_score_pts <= -5 else "Neutral")
-    car_note = ""
-    if good_car is not None or bad_car is not None:
-        car_note = f" Historical 3D post-event CAR: Good {good_car if good_car is not None else '--'}%, Bad {bad_car if bad_car is not None else '--'}%."
-    pillars.append(
-        {
-            "name": "News Sentiment & Event-Study Drift",
-            "signal": news_sig,
-            "score": round(news_score_pts, 1),
-            "rationale": f"Latest 20 headlines: {good_n} Good vs {bad_n} Bad (avg score {avg_sent:+.2f}).{car_note}",
-        }
-    )
-
-    # 5. Volatility Regime & Day-of-Week Timing (GJR-GARCH-X)
-    cond_vol = float(garch_x.get("latest_cond_vol_ann_pct") or 22.0)
-    dow_mean = capm_apt.get("day_of_week_test") or {}
-    dow_vol = garch_x.get("dow_volatility_lr_test") or {}
-    vol_by_day = garch_x.get("weekday_cond_vol") or []
-    calmest_day = min(vol_by_day, key=lambda x: x["cond_vol_ann_pct"])["day"] if vol_by_day else "Wednesday"
-    spikiest_day = max(vol_by_day, key=lambda x: x["cond_vol_ann_pct"])["day"] if vol_by_day else "Monday"
-
-    # Penalize high risk/volatility (>28% annualized) slightly
-    vol_score = _clip((24.0 - cond_vol) * 0.7, -12.0, 10.0)
-    vol_sig = "Bullish" if cond_vol < 19.0 else ("Bearish" if cond_vol > 28.0 else "Neutral")
-    pillars.append(
-        {
-            "name": "GARCH Volatility & Weekday Timing",
-            "signal": vol_sig,
-            "score": round(vol_score, 1),
-            "rationale": (
-                f"GJR-GARCH conditional vol is {cond_vol:.1f}% ann. "
-                + (
-                    f"Weekday volatility differs significantly (p={dow_vol.get('p_value')}): calmest on {calmest_day}, highest on {spikiest_day}."
-                    if dow_vol.get("significant")
-                    else f"No significant weekday mean (p={dow_mean.get('p_value')}) or vol shift."
-                )
-            ),
-        }
-    )
-
-    # 6. Tax Efficiency & Workforce Scale
-    etr = fundamental.get("effective_tax_rate")
-    emp = fundamental.get("employees")
-    age = fundamental.get("median_age")
-    tax_score = 0.0
-    if etr is not None:
-        etr_pct = float(etr) * 100.0
-        # Reward lower effective tax burden vs 25% statutory benchmark
-        tax_score = _clip((25.5 - etr_pct) * 0.8, -8.0, 8.0)
-        tax_txt = f"Effective tax rate {etr_pct:.1f}% ({fundamental.get('tax_source', 'Estimate')})."
+    # Calibrated directional confidence (50% = coin flip; requires beating majority base rate + CW edge)
+    if acc_edge_pct > 0 and cw_p < 0.25:
+        cal_conf = 50.0 + min(26.0, acc_edge_pct * 1.8 + max(0.0, 0.20 - cw_p) * 40.0)
     else:
-        tax_txt = "Effective tax rate unavailable."
-    tax_sig = "Bullish" if tax_score >= 2.5 else ("Bearish" if tax_score <= -2.5 else "Neutral")
-    pillars.append(
-        {
-            "name": "Corporate Tax & Workforce Structure",
-            "signal": tax_sig,
-            "score": round(tax_score, 1),
-            "rationale": (
-                f"{tax_txt} Workforce: {int(emp):,} employees" if emp else f"{tax_txt} Workforce unavailable"
-            )
-            + (f", median age {float(age):.1f} yrs ({fundamental.get('age_source', 'Estimate')})." if age else "."),
-        }
-    )
+        cal_conf = max(20.0, 48.0 + min(0.0, acc_edge_pct) * 1.2 - max(0.0, cw_p - 0.5) * 12.0)
+    confidence_pct = int(round(_clip(cal_conf, 15.0, 82.0)))
 
-    # 7. Monetary Policy & Macro Regime (RBI Repo Rate, Yield Curve & CPI)
-    m_ctx = macro_context or {}
-    repo_now = float(m_ctx.get("repo_rate_pct") or 6.0)
-    repo_chg_bps = float(m_ctx.get("repo_change_bps") or 0.0)
-    cpi_now = float(m_ctx.get("cpi_yoy_pct") or 6.0)
-    spread_now = float(m_ctx.get("term_spread_pct") or 1.38)
-    mpc_regime = str(m_ctx.get("mpc_regime") or "Neutral")
+    # Strict gate for issuing a directional tilt vs honest NEUTRAL / NO CAUSAL EDGE
+    has_causal_edge = bool(cw_p < 0.10 and acc_edge_pct > 0.0 and abs(expected_next_bps) >= 5.0)
+    alpha_ann = float(apt.get("alpha_ann_pct") or 0.0)
 
-    m_coefs = {c["factor"]: float(c["beta"]) for c in (macro_apt or {}).get("coefficients", [])}
-    repo_beta = m_coefs.get("d_repo_pp", 0.0)
-    cpi_beta = m_coefs.get("d_cpi_pp", 0.0)
-    spread_beta = m_coefs.get("term_spread", 0.0)
-
-    macro_score = 0.0
-    if m_coefs:
-        # Tightening / high inflation penalizes rate-negative & inflation-squeezed stocks
-        if repo_chg_bps > 0 or mpc_regime == "Tightening":
-            macro_score += _clip(repo_beta * 1.2, -7.0, 5.0)
-        elif repo_chg_bps < 0 or mpc_regime == "Easing":
-            macro_score += _clip(-repo_beta * 1.2, -5.0, 7.0)
-        if cpi_now > 5.5:
-            macro_score += _clip(cpi_beta * 1.1, -5.0, 4.0)
-        macro_score += _clip(spread_beta * (spread_now - 1.0) * 0.5, -3.0, 3.0)
-        macro_score = _clip(macro_score, -12.0, 10.0)
-
-    macro_sig = "Bullish" if macro_score >= 3.0 else ("Bearish" if macro_score <= -3.0 else "Neutral")
-    pillars.append(
-        {
-            "name": "RBI Repo & Inflation Macro Regime",
-            "signal": macro_sig,
-            "score": round(macro_score, 1),
-            "rationale": (
-                f"RBI Repo {repo_now:.2f}% ({mpc_regime}), CPI {cpi_now:.2f}%, 10Y-Repo spread {spread_now:+.2f}%. "
-                f"Monthly sensitivities: ΔRepo β={repo_beta:+.2f}, ΔCPI β={cpi_beta:+.2f}."
-            ),
-        }
-    )
-
-    # 8. Financial Ratios & Balance-Sheet Health
-    r_info = ratios_res or {}
-    if r_info.get("available"):
-        h_score = float(r_info.get("health_score") or 50.0)
-        ratio_pts = _clip((h_score - 55.0) * 0.45, -18.0, 18.0)
-        ratio_sig = "Bullish" if h_score >= 68.0 else ("Bearish" if h_score < 45.0 else "Neutral")
-        key_items = {x["key"]: x["formatted"] for x in r_info.get("items", [])}
-        snippet = ", ".join(
-            f"{lbl} {key_items[k]}"
-            for k, lbl in (("current_ratio", "CR"), ("debt_to_equity", "D/E"), ("roce_pct", "ROCE"), ("roe_pct", "ROE"), ("trailing_pe", "P/E"))
-            if k in key_items
-        )
-        pillars.append(
-            {
-                "name": "Financial Ratios & Capital Health",
-                "signal": ratio_sig,
-                "score": round(ratio_pts, 1),
-                "rationale": (
-                    f"{r_info.get('health_grade')} (score {h_score:.0f}/100; {r_info.get('strong_count', 0)} Strong, {r_info.get('watch_weak_count', 0)} Watch/Weak). {snippet}."
-                ),
-            }
-        )
-
-    total_score = round(_clip(sum(p["score"] for p in pillars), -100.0, 100.0), 1)
-
-    # Confidence based on OOS explanatory power, sample size, and data provenance
-    base_conf = 42.0
-    base_conf += _clip(apt_r2_oos * 60.0, 0.0, 28.0)
-    base_conf += _clip((apt_hit - 50.0) * 0.6, 0.0, 15.0)
-    if fundamental.get("tax_source") == "Live Filing":
-        base_conf += 5.0
-    if fundamental.get("employees_source") == "Live Filing":
-        base_conf += 5.0
-    if fundamental.get("age_source") == "User CSV":
-        base_conf += 5.0
-    confidence_pct = int(round(_clip(base_conf, 25.0, 95.0)))
-
-    # Upgrade #5: Gate structural BULLISH / ACCUMULATE on non-negative trailing alpha (>= -2%)
-    if total_score >= 28 and alpha_ann >= -2.0:
-        verdict = "BULLISH / ACCUMULATE"
+    if has_causal_edge and expected_next_bps > 0:
+        verdict = "CAUSAL TILT: CONSTRUCTIVE"
         action_tone = "positive"
-    elif total_score >= 10 and alpha_ann < -2.0:
-        verdict = "TACTICAL CATCH-UP (NEG. ALPHA)"
-        action_tone = "neutral"
-    elif total_score >= 10:
-        verdict = "MILDLY BULLISH / ACCUMULATE ON DIPS"
-        action_tone = "positive"
-    elif total_score > -10:
-        verdict = "NEUTRAL / HOLD"
-        action_tone = "neutral"
-    elif total_score > -28:
-        verdict = "CAUTIOUS / TRIM ON STRENGTH"
+    elif has_causal_edge and expected_next_bps < 0:
+        verdict = "CAUSAL TILT: CAUTIOUS"
         action_tone = "negative"
     else:
-        verdict = "BEARISH / AVOID"
-        action_tone = "negative"
+        verdict = "NEUTRAL / NO CAUSAL EDGE"
+        action_tone = "neutral"
 
-    # High-level 1-sentence executive summary distinguishing Tactical Mean-Reversion vs Structural Alpha
-    top_pos = max(pillars, key=lambda x: x["score"])
-    top_neg = min(pillars, key=lambda x: x["score"])
-    alpha_caveat = ""
-    if total_score >= 10 and alpha_ann < -3.0:
-        alpha_caveat = f" Note: trailing APT alpha is negative ({alpha_ann:+.1f}%/yr), so this is a tactical factor/catch-up signal rather than structural alpha."
-    if total_score >= 10:
-        headline = (
-            f"Models lean constructive on {ticker} ({verdict}, score {total_score:+.1f}): "
-            f"led by {top_pos['name']} ({top_pos['score']:+.1f}), while watching {top_neg['name']} ({top_neg['score']:+.1f}).{alpha_caveat}"
+    # Headline strictly states point forecast, residual band, and causal OOS vs naive benchmark
+    headline = (
+        f"{best_name}: next-session forecast {expected_next_bps:+.1f} bps "
+        f"(80% OOS error band: {band_1d_80_low_bps:+.0f} to {band_1d_80_high_bps:+.0f} bps). "
+        f"OOS R² vs Zero={causal_r2_zero:+.4f}, Hit {hit_pct:.1f}% vs {base_pct:.1f}% majority base rate (CW t={cw_stat:+.2f}, p={cw_p:.3f}). "
+        + (
+            "Causal predictors show modest statistical edge above naive."
+            if has_causal_edge
+            else "No statistically significant causal t-1 edge over naive benchmarks — treat direction as uncertain."
         )
-    elif total_score <= -10:
-        headline = (
-            f"Models advise caution on {ticker} ({verdict}, score {total_score:+.1f}): "
-            f"weighed down by {top_neg['name']} ({top_neg['score']:+.1f}); consider waiting for factor stabilization."
-        )
-    else:
-        headline = (
-            f"Mixed/balanced factor picture for {ticker} ({verdict}, score {total_score:+.1f}): "
-            f"{top_pos['name']} ({top_pos['score']:+.1f}) is offset by {top_neg['name']} ({top_neg['score']:+.1f})."
-        )
+    )
 
-    # Volatility-Adjusted Sizing & 20-Day 90% Risk Band
+    # Volatility-Adjusted Sizing (GARCH-X affects ONLY position sizing & 20D risk band, never direction)
+    cond_vol = float(garch_x.get("latest_cond_vol_ann_pct") or (resid_std_bps / 100.0 * np.sqrt(252.0)))
     if cond_vol < 20.0:
         alloc_tier = "Standard (100% Core Size)"
     elif cond_vol < 26.0:
@@ -344,55 +139,150 @@ def generate_investment_suggestion(
         alloc_tier = "Defensive (25% Max Tactical)"
 
     daily_var_95_pct = round(-1.645 * (cond_vol / np.sqrt(252.0)), 2)
-    band_mult = 1.645 * (cond_vol / 100.0) * np.sqrt(20.0 / 252.0)
-    band_20d_low = round(spot * (1.0 - band_mult), 2) if spot > 0 else 0.0
-    band_20d_high = round(spot * (1.0 + band_mult), 2) if spot > 0 else 0.0
+    band_mult_20d = 1.645 * (cond_vol / 100.0) * np.sqrt(20.0 / 252.0)
+    band_20d_low = round(spot * (1.0 - band_mult_20d), 2) if spot > 0 else 0.0
+    band_20d_high = round(spot * (1.0 + band_mult_20d), 2) if spot > 0 else 0.0
 
-    # Actionable Playbook Bullets
-    playbook: list[str] = []
-    if oos_fair and oos_gap_pct < -5.0:
-        playbook.append(
-            f"Valuation Cushion: Spot ₹{spot:,.1f} trades {abs(oos_gap_pct):.1f}% above the APT OOS implied path (₹{float(oos_fair):,.1f}) — prefer staggered entry on pullbacks rather than chasing."
-        )
-    elif oos_fair and oos_gap_pct > 5.0:
-        playbook.append(
-            f"Tactical Factor Catch-Up: Spot ₹{spot:,.1f} lags the APT OOS implied path (₹{float(oos_fair):,.1f}, {oos_gap_pct:+.1f}%) while trailing annual alpha is {alpha_ann:+.1f}% — stage entries only if supply-chain momentum holds."
-        )
-    else:
-        playbook.append(
-            f"Fairly Priced vs Factors: Spot ₹{spot:,.1f} tracks closely with current Market + Supply-Chain factor expectations."
-        )
+    # Structured Research Dimensions (separate scales; NOT summed together as uncalibrated points)
+    granger_hits = [
+        c["pair"]
+        for c in (var_res.get("causality") or [])
+        if c.get("effect") == "target_ret" and c.get("significant_10pct")
+    ]
+    irf_list = var_res.get("irf") or []
+    irf_5d = 0.0
+    if len(irf_list) > 5:
+        irf_5d = float(irf_list[5].get("input_ret_cum_bps", 0.0)) + float(irf_list[5].get("output_ret_cum_bps", 0.0))
 
-    if inputs or outputs:
-        lead_watch = inputs[0]["label"] if abs(beta_in) >= abs(beta_out) and inputs else (outputs[0]["label"] if outputs else "key peers")
-        playbook.append(
-            f"Supply-Chain Monitor: Track {lead_watch} closely — upstream 1M basket is {in_1m:+.1f}% and downstream customers are {out_1m:+.1f}%."
-        )
+    dow_mean = capm_apt.get("day_of_week_test") or {}
+    dow_vol = garch_x.get("dow_volatility_lr_test") or {}
+    vol_by_day = garch_x.get("weekday_cond_vol") or []
+    calmest_day = min(vol_by_day, key=lambda x: x["cond_vol_ann_pct"])["day"] if vol_by_day else "Wednesday"
+    spikiest_day = max(vol_by_day, key=lambda x: x["cond_vol_ann_pct"])["day"] if vol_by_day else "Monday"
 
-    if dow_vol.get("significant"):
-        playbook.append(
-            f"Execution Timing (Weekday Volatility): GARCH-X confirms significant weekday risk clustering (p={dow_vol.get('p_value')}); prefer executing staged orders on {calmest_day} and avoid market orders into {spikiest_day} spikes."
-        )
-    else:
-        playbook.append(
-            f"Execution Timing: Day-of-the-week effects are statistically weak here — prioritize news catalysts & NIFTY trend over calendar day."
-        )
+    r_info = ratios_res or {}
+    h_score = float(r_info.get("health_score") or 50.0)
+    m_ctx = macro_context or {}
+    m_apt = macro_apt or {}
+    repo_now = float(m_ctx.get("repo_rate_pct") or 6.0)
+    cpi_now = float(m_ctx.get("cpi_yoy_pct") or 6.0)
+    spread_now = float(m_ctx.get("term_spread_pct") or 1.38)
+    repo_chg_months = int(m_apt.get("active_repo_change_months") or 0)
 
-    if fundamental.get("age_source") == "Benchmark Estimate":
-        playbook.append(
-            "Data Caveat: Employee median age uses sector Benchmark Estimates; upload BRSR/HR figures in UNIVERSE & CSV for exact cross-sectional calibration."
-        )
+    attr_r2 = float((apt.get("oos") or {}).get("oos_r2") or 0.0)
+    alpha_t = float(apt.get("alpha_t_stat") or 0.0)
 
-    playbook.append(
-        f"Macro Policy Watch: RBI Repo sits at {repo_now:.2f}% ({mpc_regime}) with CPI at {cpi_now:.2f}% — monitor next MPC announcement (CAR tracked in Event Study) as ΔRepo β is {repo_beta:+.2f}."
-    )
+    pillars: list[dict[str, Any]] = [
+        {
+            "name": "Causal Forecast (t-1 -> t Expanding)",
+            "signal": "Bullish" if (has_causal_edge and expected_next_bps > 0) else ("Bearish" if (has_causal_edge and expected_next_bps < 0) else "Neutral"),
+            "score": expected_next_bps,
+            "unit": "bps",
+            "mode": "Causal Forecast",
+            "rationale": (
+                f"Point forecast {expected_next_bps:+.1f} bps (80% residual band {band_1d_80_low_bps:+.0f}..{band_1d_80_high_bps:+.0f} bps). "
+                f"Ridge next-day={next_ridge if next_ridge is not None else '--'} bps, XGBoost={next_xgb if next_xgb is not None else '--'} bps; "
+                f"best OOS R² vs Zero={causal_r2_zero:+.4f}, Hit={hit_pct:.1f}% vs Base={base_pct:.1f}% (CW p={cw_p:.3f})."
+            ),
+        },
+        {
+            "name": "VAR(p) Supply-Chain Lead-Lag",
+            "signal": "Bullish" if (granger_hits and irf_5d > 5) else ("Bearish" if (granger_hits and irf_5d < -5) else "Neutral"),
+            "score": round(irf_5d, 1),
+            "unit": "5D IRF bps",
+            "mode": "Causal Lead-Lag",
+            "rationale": (
+                f"VAR({var_res.get('lag_order', '-')}) OOS R²={float((var_res.get('oos') or {}).get('oos_r2') or 0.0):+.4f}. "
+                + (
+                    f"Significant Granger spillover ({', '.join(granger_hits)}, 5D cum IRF {irf_5d:+.1f} bps)."
+                    if granger_hits
+                    else "No statistically significant multi-day Granger spillover (shocks clear mostly intraday)."
+                )
+            ),
+        },
+        {
+            "name": "Volatility Risk Sizing (GJR-GARCH-X)",
+            "signal": "Neutral",
+            "score": round(cond_vol, 1),
+            "unit": "% ann vol",
+            "mode": "Risk Sizing Only",
+            "rationale": (
+                f"GARCH conditional volatility is {cond_vol:.1f}% ann (daily 95% VaR {daily_var_95_pct:.2f}%) -> {alloc_tier}. "
+                + (
+                    f"Weekday volatility LR-test p={dow_vol.get('p_value')} (calmest {calmest_day}, spikiest {spikiest_day})."
+                    if dow_vol.get("significant")
+                    else "Volatility used purely for position sizing, not directional tilt."
+                )
+            ),
+        },
+        {
+            "name": "Financial Ratios & Capital Health",
+            "signal": "Bullish" if (r_info.get("available") and h_score >= 68) else ("Bearish" if (r_info.get("available") and h_score < 45) else "Neutral"),
+            "score": round(h_score, 1) if r_info.get("available") else 0.0,
+            "unit": "/100 health",
+            "mode": "Fundamental Screen",
+            "rationale": (
+                f"{r_info.get('health_grade')} ({h_score:.0f}/100; {r_info.get('strong_count', 0)} Strong, {r_info.get('watch_weak_count', 0)} Watch/Weak) — cross-sectional quality check, excluded from daily timing."
+                if r_info.get("available")
+                else "Statement ratios unavailable."
+            ),
+        },
+        {
+            "name": "Contemporaneous Day-t Attribution",
+            "signal": "Neutral",
+            "score": round(alpha_ann, 1),
+            "unit": "% ann α (ex-post)",
+            "mode": "Explain Today (Non-Predictive)",
+            "rationale": (
+                f"Trailing unconditional APT α={alpha_ann:+.2f}%/yr (t={alpha_t:+.2f}); same-day NSE attribution OOS R²={attr_r2:.3f}. "
+                f"Measures co-movement with realized NIFTY & peers (not a future price forecast)."
+            ),
+        },
+        {
+            "name": "Macro & Fundamental Provenance",
+            "signal": "Neutral",
+            "score": repo_chg_months,
+            "unit": "policy moves",
+            "mode": "Context / Low-DOF",
+            "rationale": (
+                f"RBI Repo {repo_now:.2f}%, CPI {cpi_now:.2f}%, Spread {spread_now:+.2f}% ({repo_chg_months} non-zero repo months — low DOF, excluded from timing). "
+                f"Workforce/Tax: Emp ({fundamental.get('employees_source', '--')}), Age ({fundamental.get('age_source', '--')}), Tax ({fundamental.get('tax_source', '--')})."
+            ),
+        },
+    ]
+
+    playbook = [
+        f"Causal Forecast & Error Band: Expected next-day excess return {expected_next_bps:+.1f} bps; empirical 80% OOS interval is {band_1d_80_low_bps:+.0f} to {band_1d_80_high_bps:+.0f} bps (95%: {band_1d_95_low_bps:+.0f} to {band_1d_95_high_bps:+.0f} bps).",
+        f"Statistical Benchmark Check: {best_name} achieves {hit_pct:.1f}% hit rate vs {base_pct:.1f}% majority base rate (binomial p={binom_p:.3f}, Clark-West p={cw_p:.3f}).",
+        f"Position Sizing Only (Not Direction): Conditional volatility {cond_vol:.1f}% implies {alloc_tier} and an illustrative 20D 90% price envelope of ₹{band_20d_low:,.1f}–₹{band_20d_high:,.1f}.",
+        f"Day-of-Week Timing: Mean weekday F-test p={dow_mean.get('p_value', '--')}; GARCH weekday vol LR-test p={dow_vol.get('p_value', '--')}."
+        + (f" Prefer staging execution near {calmest_day}." if dow_vol.get("significant") else " Prioritize fundamentals over weekday effects."),
+        f"Data Provenance: Cross-sectional characteristics ({fundamental.get('employees_source')}, {fundamental.get('age_source')}, {fundamental.get('tax_source')}) are kept outside directional timing.",
+    ]
 
     return {
         "verdict": verdict,
         "action_tone": action_tone,
-        "composite_score": total_score,
+        "has_causal_edge": has_causal_edge,
+        "composite_score": expected_next_bps,
         "confidence_pct": confidence_pct,
         "headline": headline,
+        "forecast": {
+            "model_name": best_name,
+            "expected_next_day_bps": expected_next_bps,
+            "band_1d_80_low_bps": band_1d_80_low_bps,
+            "band_1d_80_high_bps": band_1d_80_high_bps,
+            "band_1d_95_low_bps": band_1d_95_low_bps,
+            "band_1d_95_high_bps": band_1d_95_high_bps,
+            "oos_r2_vs_zero": causal_r2_zero,
+            "oos_r2_vs_mean": causal_r2_mean,
+            "hit_rate_pct": hit_pct,
+            "majority_base_rate_pct": base_pct,
+            "accuracy_edge_pct": acc_edge_pct,
+            "cw_stat_vs_zero": cw_stat,
+            "cw_p_vs_zero": cw_p,
+            "binom_p_value": binom_p,
+        },
         "sizing": {
             "allocation_tier": alloc_tier,
             "cond_vol_ann_pct": round(cond_vol, 2),
@@ -402,5 +292,5 @@ def generate_investment_suggestion(
         },
         "pillars": pillars,
         "playbook": playbook,
-        "disclaimer": "Quantitative research signal derived from historical factor, supply-chain, news, and volatility models — not personalized SEBI-registered financial advice.",
+        "disclaimer": "Quantitative research dashboard: daily causal R^2 on liquid equities is typically near zero; OOS error bands & benchmark comparisons are shown for transparency and are not investment advice.",
     }

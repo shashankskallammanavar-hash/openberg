@@ -10,17 +10,21 @@ import csv
 import io
 import math
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote_plus
 
 import feedparser
 import httpx
+import pandas as pd
 import yfinance as yf
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 from . import db
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+_NSE_CLOSE_MINUTES = 15 * 60 + 30
 
 _ANALYZER = SentimentIntensityAnalyzer()
 
@@ -130,23 +134,58 @@ def classify_headline(title: str) -> tuple[str, float, str]:
 
 
 def _parse_date_iso(raw: Any) -> str:
+    """Parse headline timestamp into IST (`YYYY-MM-DD HH:MM IST`) or date-only (`YYYY-MM-DD`)."""
+    now_ist = datetime.now(_IST).strftime("%Y-%m-%d %H:%M IST")
     if raw is None:
-        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return now_ist
     if isinstance(raw, (int, float)):
-        return datetime.fromtimestamp(float(raw), tz=timezone.utc).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(float(raw), tz=timezone.utc).astimezone(_IST).strftime("%Y-%m-%d %H:%M IST")
     s = str(raw).strip()
     if not s:
-        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    # Try ISO directly
+        return now_ist
     try:
-        if len(s) >= 10 and s[4] == "-" and s[7] == "-":
-            return s[:10]
+        # GDELT compact UTC: YYYYMMDDTHHMMSSZ
+        if re.fullmatch(r"\d{8}T\d{6}Z?", s):
+            dt = datetime.strptime(s[:15], "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc).astimezone(_IST)
+            return dt.strftime("%Y-%m-%d %H:%M IST")
+        # Full ISO timestamp (with T/space & time)
+        if len(s) >= 16 and s[4] == "-" and s[7] == "-" and ("T" in s or " " in s):
+            clean = s.replace(" IST", "+05:30").replace("Z", "+00:00")
+            dt = datetime.fromisoformat(clean)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_IST)
+            else:
+                dt = dt.astimezone(_IST)
+            return dt.strftime("%Y-%m-%d %H:%M IST")
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            return s
         if len(s) >= 8 and s[:8].isdigit():
             return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
         dt = parsedate_to_datetime(s)
-        return dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_IST).strftime("%Y-%m-%d %H:%M IST")
     except Exception:
-        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return now_ist
+
+
+def effective_nse_event_date(published_at: str) -> pd.Timestamp:
+    """Return the first NSE calendar date that can react to a headline without post-close leakage.
+
+    - Headlines stamped before 15:30 IST stay on their calendar date.
+    - Headlines stamped >= 15:30 IST, or date-only records lacking an intraday clock time,
+      shift forward +1 calendar day before snapping onto the NSE trading calendar.
+    """
+    s = (published_at or "").strip()
+    clean = re.sub(r"\s+IST$", "", s)
+    has_time = bool(re.search(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}", clean))
+    dt = pd.to_datetime(clean)
+    if has_time:
+        mins = int(dt.hour) * 60 + int(dt.minute)
+        if mins >= _NSE_CLOSE_MINUTES:
+            return dt.normalize() + pd.Timedelta(days=1)
+        return dt.normalize()
+    return dt.normalize() + pd.Timedelta(days=1)
 
 
 def _fetch_yfinance_news(ticker: str) -> list[dict[str, Any]]:
@@ -356,8 +395,15 @@ def import_news_csv(ticker: str, raw_csv: str) -> int:
     return len(events)
 
 
-def get_news_for_ticker(ticker: str, company_name: str = "", force_refresh: bool = False) -> list[dict[str, Any]]:
+def get_news_for_ticker(
+    ticker: str,
+    company_name: str = "",
+    force_refresh: bool = False,
+    snapshot_only: bool = False,
+) -> list[dict[str, Any]]:
     existing = db.list_news_events(ticker.upper(), limit=250)
+    if snapshot_only:
+        return existing
     if existing and not force_refresh:
         return existing
     return refresh_news_for_ticker(ticker, company_name)

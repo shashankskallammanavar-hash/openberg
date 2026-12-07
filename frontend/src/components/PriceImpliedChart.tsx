@@ -27,10 +27,10 @@ export default function PriceImpliedChart({
   splitDate,
 }: PriceImpliedChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [showApt, setShowApt] = useState(true);
+  const [showApt, setShowApt] = useState(false);
   const [showCapm, setShowCapm] = useState(false);
-  const [showOos, setShowOos] = useState(true);
-  const [showRolling, setShowRolling] = useState(true);
+  const [showOos, setShowOos] = useState(false);
+  const [showRolling, setShowRolling] = useState(false);
   const [showEvents, setShowEvents] = useState(true);
 
   useEffect(() => {
@@ -83,13 +83,13 @@ export default function PriceImpliedChart({
 
     if (showApt) {
       const aptData = candles
-        .filter((c) => c.apt_implied != null)
-        .map((c) => ({ time: c.time as Time, value: c.apt_implied as number }));
+        .filter((c) => c.attr_one_step != null)
+        .map((c) => ({ time: c.time as Time, value: c.attr_one_step as number }));
       if (aptData.length > 0) {
         const aptSeries = chart.addSeries(LineSeries, {
           color: "#F59E0B",
           lineWidth: 2,
-          title: "APT 1-Step Fair",
+          title: "Ex-Post Attr. Fit (t)",
         });
         aptSeries.setData(aptData);
       }
@@ -97,14 +97,14 @@ export default function PriceImpliedChart({
 
     if (showCapm) {
       const capmData = candles
-        .filter((c) => c.capm_implied != null)
-        .map((c) => ({ time: c.time as Time, value: c.capm_implied as number }));
+        .filter((c) => c.capm_attr_one_step != null)
+        .map((c) => ({ time: c.time as Time, value: c.capm_attr_one_step as number }));
       if (capmData.length > 0) {
         const capmSeries = chart.addSeries(LineSeries, {
           color: "#38BDF8",
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
-          title: "CAPM Implied",
+          title: "Ex-Post CAPM Attr. (t)",
         });
         capmSeries.setData(capmData);
       }
@@ -112,16 +112,16 @@ export default function PriceImpliedChart({
 
     if (showOos) {
       const oosData = candles
-        .filter((c) => c.apt_oos_implied != null)
+        .filter((c) => c.attr_oos_path != null)
         .map((c) => ({
           time: c.time as Time,
-          value: c.apt_oos_implied as number,
+          value: c.attr_oos_path as number,
         }));
       if (oosData.length > 0) {
         const oosSeries = chart.addSeries(LineSeries, {
           color: "#A78BFA",
           lineWidth: 2,
-          title: "APT OOS Path",
+          title: "Ex-Post Attr. Path (Not Forecast)",
         });
         oosSeries.setData(oosData);
       }
@@ -129,17 +129,17 @@ export default function PriceImpliedChart({
 
     if (showRolling) {
       const rollingData = candles
-        .filter((c) => c.rolling_oos_implied != null)
+        .filter((c) => c.rolling_attr_path != null)
         .map((c) => ({
           time: c.time as Time,
-          value: c.rolling_oos_implied as number,
+          value: c.rolling_attr_path as number,
         }));
       if (rollingData.length > 0) {
         const rollingSeries = chart.addSeries(LineSeries, {
           color: "#2DD4BF",
           lineWidth: 2,
           lineStyle: LineStyle.Dashed,
-          title: "Rolling 120D OOS",
+          title: "Rolling 120D Attr. (Ex-Post)",
         });
         rollingSeries.setData(rollingData);
       }
@@ -219,53 +219,57 @@ export default function PriceImpliedChart({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#182234] px-3 py-1.5 text-[11px] font-mono">
         <div className="flex items-center gap-2">
           <span className="font-semibold text-amber-300">{ticker}</span>
-          <span className="text-slate-500">OHLC + MODEL IMPLIED PRICE</span>
+          <span className="text-slate-500">NSE OHLC · OVERLAYS = EX-POST ATTRIBUTION (NOT FORECAST)</span>
           {splitDate && (
             <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-300">
-              OOS START: {splitDate}
+              EVAL SPLIT: {splitDate}
             </span>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={() => setShowApt((v) => !v)}
+            title="Contemporaneous Day-t APT factor fit (uses realized NIFTY & peers)"
             className={`rounded px-1.5 py-0.5 border transition ${
               showApt
                 ? "border-amber-500/50 bg-amber-500/15 text-amber-300"
                 : "border-[#1C273A] text-slate-500"
             }`}
           >
-            APT 1-Step
+            Attr. Fit (t)
           </button>
           <button
             onClick={() => setShowOos((v) => !v)}
+            title="Ex-post conditional attribution path (not a forecast)"
             className={`rounded px-1.5 py-0.5 border transition ${
               showOos
                 ? "border-violet-500/50 bg-violet-500/15 text-violet-300"
                 : "border-[#1C273A] text-slate-500"
             }`}
           >
-            OOS Path
+            Attr. Path (Ex-Post)
           </button>
           <button
             onClick={() => setShowRolling((v) => !v)}
+            title="Rolling 120-day ex-post attribution path"
             className={`rounded px-1.5 py-0.5 border transition ${
               showRolling
                 ? "border-teal-500/50 bg-teal-500/15 text-teal-300"
                 : "border-[#1C273A] text-slate-500"
             }`}
           >
-            Rolling 120D
+            Rolling Attr.
           </button>
           <button
             onClick={() => setShowCapm((v) => !v)}
+            title="Contemporaneous Day-t CAPM fit"
             className={`rounded px-1.5 py-0.5 border transition ${
               showCapm
                 ? "border-sky-500/50 bg-sky-500/15 text-sky-300"
                 : "border-[#1C273A] text-slate-500"
             }`}
           >
-            CAPM
+            CAPM Attr.
           </button>
           <button
             onClick={() => setShowEvents((v) => !v)}

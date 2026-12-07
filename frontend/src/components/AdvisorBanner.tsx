@@ -27,29 +27,75 @@ export function AdvisorFullPanel({ advisor }: { advisor: AdvisorResult }) {
       ? "bg-rose-500/20 text-rose-300 border-rose-500/50"
       : "bg-amber-500/20 text-amber-300 border-amber-500/50";
 
+  const fc = advisor.forecast;
+
   return (
     <div className={`rounded-lg border p-4 font-mono text-xs space-y-4 ${toneBorder}`}>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <span className={`rounded border px-2.5 py-1 text-xs font-bold ${toneBadge}`}>
             {advisor.verdict}
           </span>
-          <span className="text-slate-200 font-semibold tabular-nums">
-            Composite Score: {advisor.composite_score >= 0 ? "+" : ""}
-            {advisor.composite_score.toFixed(1)} / 100
-          </span>
+          {fc ? (
+            <span className="text-slate-200 font-semibold tabular-nums">
+              Causal Forecast ({fc.model_name}): {fc.expected_next_day_bps >= 0 ? "+" : ""}
+              {fc.expected_next_day_bps.toFixed(1)} bps · 80% Error Band:{" "}
+              {fc.band_1d_80_low_bps >= 0 ? "+" : ""}
+              {fc.band_1d_80_low_bps.toFixed(0)} to {fc.band_1d_80_high_bps >= 0 ? "+" : ""}
+              {fc.band_1d_80_high_bps.toFixed(0)} bps
+            </span>
+          ) : (
+            <span className="text-slate-200 font-semibold tabular-nums">
+              Point Forecast: {advisor.composite_score >= 0 ? "+" : ""}
+              {advisor.composite_score.toFixed(1)} bps
+            </span>
+          )}
           <span className="text-slate-400 tabular-nums">
-            Model Confidence: {advisor.confidence_pct}%
+            Calibrated Confidence: {advisor.confidence_pct}%
           </span>
         </div>
       </div>
 
       <p className="text-slate-200 leading-relaxed">{advisor.headline}</p>
 
+      {fc && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
+          <div className="rounded border border-[#1C273A] bg-[#0B111B] p-2.5">
+            <div className="text-[10px] text-slate-400">CAUSAL OOS R² VS ZERO</div>
+            <div className={`mt-0.5 font-bold ${fc.oos_r2_vs_zero > 0 ? "text-emerald-400" : "text-rose-400"}`}>
+              {fc.oos_r2_vs_zero >= 0 ? "+" : ""}
+              {fc.oos_r2_vs_zero.toFixed(4)}
+            </div>
+          </div>
+          <div className="rounded border border-[#1C273A] bg-[#0B111B] p-2.5">
+            <div className="text-[10px] text-slate-400">HIT RATE VS MAJORITY BASE</div>
+            <div className={`mt-0.5 font-bold ${fc.accuracy_edge_pct > 0 ? "text-emerald-400" : "text-amber-300"}`}>
+              {fc.hit_rate_pct.toFixed(1)}% vs {fc.majority_base_rate_pct.toFixed(1)}% ({fc.accuracy_edge_pct >= 0 ? "+" : ""}
+              {fc.accuracy_edge_pct.toFixed(1)}%)
+            </div>
+          </div>
+          <div className="rounded border border-[#1C273A] bg-[#0B111B] p-2.5">
+            <div className="text-[10px] text-slate-400">CLARK-WEST NESTED TEST</div>
+            <div className={`mt-0.5 font-bold ${fc.cw_p_vs_zero < 0.05 ? "text-emerald-400" : "text-slate-200"}`}>
+              t = {fc.cw_stat_vs_zero >= 0 ? "+" : ""}
+              {fc.cw_stat_vs_zero.toFixed(2)} (p = {fc.cw_p_vs_zero.toFixed(3)})
+            </div>
+          </div>
+          <div className="rounded border border-[#1C273A] bg-[#0B111B] p-2.5">
+            <div className="text-[10px] text-slate-400">95% EMPIRICAL OOS BAND</div>
+            <div className="mt-0.5 font-bold text-slate-200">
+              {fc.band_1d_95_low_bps >= 0 ? "+" : ""}
+              {fc.band_1d_95_low_bps.toFixed(0)} to {fc.band_1d_95_high_bps >= 0 ? "+" : ""}
+              {fc.band_1d_95_high_bps.toFixed(0)} bps
+            </div>
+          </div>
+        </div>
+      )}
+
       {advisor.sizing && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
           <div className="rounded border border-[#1C273A] bg-[#0B111B] p-2.5">
-            <div className="text-[10px] text-slate-400">VOL-ADJUSTED ALLOCATION</div>
+            <div className="text-[10px] text-slate-400">VOL-ADJUSTED SIZING (NON-DIRECTIONAL)</div>
             <div className="mt-0.5 font-bold text-amber-300">{advisor.sizing.allocation_tier}</div>
           </div>
           <div className="rounded border border-[#1C273A] bg-[#0B111B] p-2.5">
@@ -61,7 +107,7 @@ export function AdvisorFullPanel({ advisor }: { advisor: AdvisorResult }) {
             <div className="mt-0.5 font-bold text-rose-400">{advisor.sizing.daily_var_95_pct.toFixed(2)}%</div>
           </div>
           <div className="rounded border border-[#1C273A] bg-[#0B111B] p-2.5">
-            <div className="text-[10px] text-slate-400">20-DAY 90% RISK BAND</div>
+            <div className="text-[10px] text-slate-400">20-DAY 90% VOL ENVELOPE</div>
             <div className="mt-0.5 font-bold text-slate-200">
               ₹{advisor.sizing.band_20d_low.toLocaleString("en-IN")} – ₹{advisor.sizing.band_20d_high.toLocaleString("en-IN")}
             </div>
@@ -69,7 +115,7 @@ export function AdvisorFullPanel({ advisor }: { advisor: AdvisorResult }) {
         </div>
       )}
 
-      {/* 6 Quantitative Pillars */}
+      {/* Uncoupled Research Dimensions */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
         {advisor.pillars.map((p) => {
           const pillCls =
@@ -86,20 +132,25 @@ export function AdvisorFullPanel({ advisor }: { advisor: AdvisorResult }) {
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-slate-200 truncate">{p.name}</span>
                 <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] tabular-nums ${pillCls}`}>
-                  {p.signal.toUpperCase()} ({p.score >= 0 ? "+" : ""}
-                  {p.score.toFixed(1)})
+                  {p.score >= 0 && !p.unit?.includes("/") ? "+" : ""}
+                  {p.score.toFixed(1)} {p.unit ?? ""}
                 </span>
               </div>
+              {p.mode && (
+                <div className="text-[9px] uppercase tracking-wider text-amber-400/80">
+                  MODE: {p.mode}
+                </div>
+              )}
               <p className="text-[11px] text-slate-400 leading-snug">{p.rationale}</p>
             </div>
           );
         })}
       </div>
 
-      {/* Actionable Playbook */}
+      {/* Playbook & Risk Controls */}
       <div className="rounded border border-[#1C273A] bg-[#0B111B] p-3 space-y-1.5">
         <div className="text-[11px] font-semibold text-amber-300">
-          QUANTITATIVE PLAYBOOK & RISK CONTROLS
+          CAUSAL DIAGNOSTICS & RISK CONTROLS
         </div>
         <ul className="space-y-1 text-[11px] text-slate-300 list-disc list-inside">
           {advisor.playbook.map((line, i) => (
@@ -142,21 +193,24 @@ export default function AdvisorBanner({ advisor }: { advisor: AdvisorResult }) {
       ? TrendingDown
       : AlertTriangle;
 
+  const fc = advisor.forecast;
+
   return (
     <div className={`border-b px-4 py-2 font-mono text-xs ${toneBar}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2.5 min-w-0 flex-1">
           <span className="flex items-center gap-1 text-[11px] font-semibold text-slate-300 shrink-0">
             <Compass className="h-3.5 w-3.5 text-amber-400" />
-            MODEL SUGGESTION:
+            CAUSAL SIGNAL:
           </span>
           <span className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-bold shrink-0 ${toneBadge}`}>
             <Icon className="h-3 w-3" />
             {advisor.verdict}
           </span>
           <span className="rounded bg-[#111927] px-1.5 py-0.5 text-[11px] text-slate-200 tabular-nums shrink-0">
-            Score {advisor.composite_score >= 0 ? "+" : ""}
-            {advisor.composite_score.toFixed(1)} · Conf {advisor.confidence_pct}%
+            {fc
+              ? `Next-Day ${fc.expected_next_day_bps >= 0 ? "+" : ""}${fc.expected_next_day_bps.toFixed(1)} bps (${fc.band_1d_80_low_bps.toFixed(0)}..${fc.band_1d_80_high_bps.toFixed(0)}) · Conf ${advisor.confidence_pct}%`
+              : `Fcst ${advisor.composite_score.toFixed(1)} bps · Conf ${advisor.confidence_pct}%`}
           </span>
           <span className="hidden lg:inline truncate text-[11px] text-slate-300">
             {advisor.headline}
@@ -167,7 +221,7 @@ export default function AdvisorBanner({ advisor }: { advisor: AdvisorResult }) {
           onClick={() => setExpanded((v) => !v)}
           className="flex items-center gap-1 rounded border border-[#26344C] bg-[#0B111B] px-2.5 py-1 text-[11px] text-amber-300 hover:border-amber-500/50 shrink-0"
         >
-          <span>{expanded ? "HIDE THESIS" : `WHY? ${advisor.pillars.length}-PILLAR THESIS`}</span>
+          <span>{expanded ? "HIDE AUDIT" : `WHY? ${advisor.pillars.length}-AXIS AUDIT`}</span>
           {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
         </button>
       </div>

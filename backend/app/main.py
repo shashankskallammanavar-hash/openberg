@@ -7,14 +7,17 @@ Fama-MacBeth Two-Pass, Event-Study CAR, GJR-GARCH-X, XGBoost + SHAP, Simulator).
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
+
+import pandas as pd
 
 from . import db, macro_engine, market_data, news_engine, presets
 from .models import advisor, backtest, capm_apt, event_garch, fama_macbeth, macro_apt, ml_shap, ratios, simulator, supply_chain_var
@@ -152,6 +155,7 @@ def _assemble_terminal_bundle(
     rf_annual: float = 0.067,
     include_macro: bool = True,
     force_refresh: bool = False,
+    snapshot_only: bool = False,
 ) -> dict[str, Any]:
     sym = presets.normalize_ticker(raw_ticker)
     alias_notice = None
@@ -163,14 +167,26 @@ def _assemble_terminal_bundle(
     macro_list = ["^NSEI", "^INDIAVIX", "INR=X", "BZ=F", "^NSEBANK", "^TNX", "GC=F", "HG=F"]
     all_tickers = [sym] + macro_list + peer_tickers
 
-    frames = market_data.fetch_many_ohlcv(all_tickers, period=period, force_refresh=force_refresh)
+    frames = market_data.fetch_many_ohlcv(
+        all_tickers,
+        period=period,
+        force_refresh=force_refresh,
+        snapshot_only=snapshot_only,
+    )
     target_df = frames.get(sym)
     if target_df is None or target_df.empty:
         raise HTTPException(status_code=404, detail=f"No price data found for ticker '{sym}'.")
 
     # Enrich fundamental if missing live data or force_refresh
     fund = db.get_fundamental(sym)
-    if not fund or force_refresh or (fund.get("employees_source") == "Benchmark Estimate" and fund.get("tax_source") == "Benchmark Estimate"):
+    if (
+        not snapshot_only
+        and (
+            not fund
+            or force_refresh
+            or (fund.get("employees_source") == "Benchmark Estimate" and fund.get("tax_source") == "Benchmark Estimate")
+        )
+    ):
         fund = market_data.enrich_fundamental_from_yfinance(sym)
     if not fund:
         fund = {
@@ -187,14 +203,21 @@ def _assemble_terminal_bundle(
         }
 
     news = news_engine.get_news_for_ticker(
-        sym, company_name=fund.get("company_name", sym), force_refresh=force_refresh
+        sym,
+        company_name=fund.get("company_name", sym),
+        force_refresh=force_refresh,
+        snapshot_only=snapshot_only,
     )
 
-    macro_ctx = macro_engine.get_macro_context(force_refresh=force_refresh)
+    macro_ctx = macro_engine.get_macro_context(force_refresh=(force_refresh and not snapshot_only))
     macro_df = macro_engine.get_macro_dataframe(force_refresh=False)
     rf_series = macro_engine.get_daily_rf_series(target_df.index, fallback_rf=rf_annual)
 
-    returns_df = market_data.build_return_matrix(frames)
+    returns_df = market_data.build_return_matrix(
+        frames,
+        nse_calendar_only=True,
+        lag_foreign=True,
+    )
     factor_df = capm_apt.prepare_factor_dataset(
         target_ticker=sym,
         target_ohlcv=target_df,
@@ -207,7 +230,11 @@ def _assemble_terminal_bundle(
         rf_series=rf_series,
     )
 
-    raw_ratios = market_data.fetch_financial_ratios(sym, force_refresh=force_refresh)
+    raw_ratios = market_data.fetch_financial_ratios(
+        sym,
+        force_refresh=force_refresh,
+        snapshot_only=snapshot_only,
+    )
     all_funds = db.list_fundamentals()
     peer_pes = [float(f["pe_ratio"]) for f in all_funds if f.get("pe_ratio") and 0 < float(f["pe_ratio"]) < 150]
     peer_median_pe = float(sorted(peer_pes)[len(peer_pes) // 2]) if peer_pes else None
@@ -217,21 +244,35 @@ def _assemble_terminal_bundle(
         peer_median_pe=peer_median_pe,
     )
 
-    apt_res = capm_apt.run_capm_and_apt(factor_df, rf_annual=rf_annual, include_macro=include_macro)
+    apt_res = capm_apt.run_capm_and_apt(
+        factor_df,
+        rf_annual=rf_annual,
+        include_macro=include_macro,
+        frames=frames,
+        inputs=sc["inputs"],
+        outputs=sc["outputs"],
+    )
     peer_betas = capm_apt.compute_individual_peer_betas(factor_df, returns_df, sc["inputs"], sc["outputs"])
     var_res = supply_chain_var.run_production_network_var(factor_df)
     ev_res = event_garch.run_event_study(factor_df, news, mpc_events=macro_engine.RBI_MPC_EVENTS)
     garch_res = event_garch.run_garch_x(factor_df)
-    ml_res = ml_shap.run_ml_and_shap(factor_df, fundamental=fund, include_macro=include_macro)
+    ml_res = ml_shap.run_ml_and_shap(
+        factor_df,
+        fundamental=fund,
+        include_macro=include_macro,
+        frames=frames,
+        inputs=sc["inputs"],
+        outputs=sc["outputs"],
+    )
     macro_apt_res = macro_apt.run_monthly_macro_apt(sym, frames, macro_df)
     bt_res = backtest.run_oos_backtest(
         factor_df,
-        apt_oos_pred=apt_res.get("oos_pred_series"),
+        ex_post_attr_oos_pred=apt_res.get("ex_post_attr_oos_pred"),
         rf_annual=rf_annual,
         cost_bps=10.0,
     )
 
-    # Candles + implied prices merged cleanly
+    # Candles + explicit non-predictive ex-post attribution paths
     implied_map = {p["date"]: p for p in apt_res.get("price_series", [])}
     candles = []
     for dt, row in target_df.iterrows():
@@ -245,10 +286,10 @@ def _assemble_terminal_bundle(
                 "low": float(row["low"]),
                 "close": float(row["close"]),
                 "volume": int(row["volume"]),
-                "apt_implied": imp.get("one_step_implied"),
-                "apt_oos_implied": imp.get("oos_cumulative_implied"),
-                "rolling_oos_implied": imp.get("rolling_oos_implied"),
-                "capm_implied": imp.get("capm_one_step_implied"),
+                "attr_one_step": imp.get("attr_one_step"),
+                "attr_oos_path": imp.get("attr_oos_path"),
+                "rolling_attr_path": imp.get("rolling_attr_path"),
+                "capm_attr_one_step": imp.get("capm_attr_one_step"),
             }
         )
 
@@ -258,18 +299,47 @@ def _assemble_terminal_bundle(
     high_52w = float(target_df["high"].tail(252).max())
     low_52w = float(target_df["low"].tail(252).min())
 
-    # Model comparison leaderboard (Out-of-Sample)
-    leaderboard = [
-        {"model": "CAPM (Market Only)", **((apt_res.get("capm") or {}).get("oos") or {})},
-        {"model": "Pruned Supply-Chain APT", **((apt_res.get("apt") or {}).get("oos") or {})},
-        {"model": "ElasticNet APT (L1/L2)", **((apt_res.get("apt") or {}).get("elasticnet_oos") or {})},
-        {"model": f"Adaptive Rolling APT ({apt_res.get('rolling_window_days', 120)}D)", **((apt_res.get("apt") or {}).get("rolling_oos") or {})},
-    ]
-    if var_res.get("available"):
-        leaderboard.append({"model": f"Production-Network VAR({var_res.get('lag_order')})", **(var_res.get("oos") or {})})
+    # Causal Forecasting Leaderboard (STRICT t-1 -> t, benchmarked vs Naive Zero & Mean)
+    cf = apt_res.get("causal_forecast") or {}
+    causal_leaderboard = []
+    if cf.get("available"):
+        causal_leaderboard.extend(
+            [
+                {"model": "Causal Expanding Ridge (t-1)", **(cf.get("ridge_oos") or {})},
+                {"model": "Causal APT OLS (t-1)", **(cf.get("ols_oos") or {})},
+            ]
+        )
     if ml_res.get("available"):
-        leaderboard.append({"model": "Ridge Regression", **(ml_res.get("ridge_oos") or {})})
-        leaderboard.append({"model": "XGBoost + SHAP", **(ml_res.get("xgboost_oos") or {})})
+        causal_leaderboard.extend(
+            [
+                {"model": "Causal XGBoost (t-1)", **(ml_res.get("xgboost_oos") or {})},
+                {"model": "Causal ML Ridge (t-1)", **(ml_res.get("ridge_oos") or {})},
+            ]
+        )
+    if var_res.get("available"):
+        causal_leaderboard.append({"model": f"Production-Network VAR({var_res.get('lag_order')})", **(var_res.get("oos") or {})})
+    if cf.get("available"):
+        causal_leaderboard.extend(
+            [
+                {"model": "Naive: Trailing Expanding Mean", **(cf.get("naive_mean_oos") or {})},
+                {"model": "Naive: Zero Excess Return", **(cf.get("naive_zero_oos") or {})},
+            ]
+        )
+
+    # Mode 1 Attribution Leaderboard (Contemporaneous Day-t NSE Explainability)
+    attribution_leaderboard = [
+        {"model": "CAPM Day-t Attribution", **((apt_res.get("capm") or {}).get("oos") or {})},
+        {"model": "Extended APT Attribution (t)", **((apt_res.get("apt") or {}).get("oos") or {})},
+        {"model": "ElasticNet Attribution (t)", **((apt_res.get("apt") or {}).get("elasticnet_oos") or {})},
+        {"model": f"Rolling {apt_res.get('rolling_window_days', 120)}D Attribution", **((apt_res.get("apt") or {}).get("rolling_oos") or {})},
+    ]
+    if ml_res.get("available"):
+        attribution_leaderboard.extend(
+            [
+                {"model": "Ridge Day-t Attribution", **(ml_res.get("attr_ridge_oos") or {})},
+                {"model": "XGBoost Day-t Attribution", **(ml_res.get("attr_xgboost_oos") or {})},
+            ]
+        )
 
     quote_obj = {
         "price": round(last_close, 2),
@@ -303,12 +373,34 @@ def _assemble_terminal_bundle(
         ratios_res=ratios_res,
     )
 
+    snap_key = "|".join(
+        [
+            sym,
+            period,
+            target_df.index[-1].strftime("%Y-%m-%d"),
+            str(len(factor_df)),
+            str(len(news)),
+            news[0]["published_at"] if news else "none",
+            macro_ctx.get("as_of_month", ""),
+        ]
+    )
+    snapshot_meta = {
+        "id": hashlib.sha256(snap_key.encode()).hexdigest()[:12],
+        "locked": snapshot_only,
+        "nse_bars": int(len(factor_df)),
+        "last_nse_date": factor_df.index[-1].strftime("%Y-%m-%d") if not factor_df.empty else quote_obj["last_date"],
+        "news_count": int(len(news)),
+        "macro_month": macro_ctx.get("as_of_month", ""),
+        "calendar_mode": "NSE-only (^NSEI); cross-border lagged < t; >=15:30 IST news shifted +1d",
+    }
+
     return {
         "ticker": sym,
         "alias_notice": alias_notice,
         "period": period,
         "rf_annual": rf_annual,
         "include_macro": include_macro,
+        "snapshot": snapshot_meta,
         "quote": quote_obj,
         "fundamental": fund,
         "ratios": ratios_res,
@@ -317,7 +409,9 @@ def _assemble_terminal_bundle(
         "candles": candles,
         "news": news[:80],
         "models": {
-            "leaderboard": leaderboard,
+            "leaderboard": causal_leaderboard,
+            "causal_leaderboard": causal_leaderboard,
+            "attribution_leaderboard": attribution_leaderboard,
             "advisor": advisor_res,
             "capm_apt": apt_res,
             "macro_apt": macro_apt_res,
@@ -381,6 +475,7 @@ def get_terminal(
     rf: float = Query(default=0.067, ge=0.0, le=0.25),
     include_macro: bool = True,
     refresh: bool = False,
+    snapshot_only: bool = False,
 ) -> dict[str, Any]:
     return _assemble_terminal_bundle(
         raw_ticker=ticker,
@@ -388,6 +483,71 @@ def get_terminal(
         rf_annual=rf,
         include_macro=include_macro,
         force_refresh=refresh,
+        snapshot_only=snapshot_only,
+    )
+
+
+@app.get("/api/export/prices/{ticker}")
+def export_cached_prices_csv(
+    ticker: str,
+    period: str = Query(default="3y", pattern="^(1y|2y|3y|5y)$"),
+) -> Response:
+    sym = presets.normalize_ticker(ticker)
+    sc = presets.ensure_supply_chain(sym)
+    peer_tickers = [x["peer_ticker"] for x in sc["inputs"] + sc["outputs"]]
+    macro_list = ["^NSEI", "^INDIAVIX", "INR=X", "BZ=F", "^NSEBANK", "^TNX", "GC=F", "HG=F"]
+    all_tickers = [sym] + macro_list + peer_tickers
+    frames = market_data.fetch_many_ohlcv(all_tickers, period=period, snapshot_only=True)
+    closes = {k: df["close"] for k, df in sorted(frames.items()) if df is not None and not df.empty}
+    if not closes:
+        raise HTTPException(status_code=404, detail=f"No cached prices for {sym}.")
+    wide = pd.DataFrame(closes).sort_index()
+    wide.index.name = "date"
+    csv_text = wide.to_csv()
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="prices_{sym.replace(".", "_")}_{period}.csv"'},
+    )
+
+
+@app.get("/api/export/factor-panel/{ticker}")
+def export_factor_panel_csv(
+    ticker: str,
+    period: str = Query(default="3y", pattern="^(1y|2y|3y|5y)$"),
+    rf: float = Query(default=0.067, ge=0.0, le=0.25),
+    include_macro: bool = True,
+) -> Response:
+    sym = presets.normalize_ticker(ticker)
+    sc = presets.ensure_supply_chain(sym)
+    peer_tickers = [x["peer_ticker"] for x in sc["inputs"] + sc["outputs"]]
+    macro_list = ["^NSEI", "^INDIAVIX", "INR=X", "BZ=F", "^NSEBANK", "^TNX", "GC=F", "HG=F"]
+    all_tickers = [sym] + macro_list + peer_tickers
+    frames = market_data.fetch_many_ohlcv(all_tickers, period=period, snapshot_only=True)
+    target_df = frames.get(sym)
+    if target_df is None or target_df.empty:
+        raise HTTPException(status_code=404, detail=f"No cached prices for {sym}.")
+    news = news_engine.get_news_for_ticker(sym, snapshot_only=True)
+    rf_series = macro_engine.get_daily_rf_series(target_df.index, fallback_rf=rf)
+    returns_df = market_data.build_return_matrix(frames, nse_calendar_only=True, lag_foreign=True)
+    factor_df = capm_apt.prepare_factor_dataset(
+        target_ticker=sym,
+        target_ohlcv=target_df,
+        returns_df=returns_df,
+        inputs=sc["inputs"],
+        outputs=sc["outputs"],
+        news_events=news,
+        rf_annual=rf,
+        include_macro=include_macro,
+        rf_series=rf_series,
+    )
+    if factor_df.empty:
+        raise HTTPException(status_code=404, detail=f"Insufficient aligned rows for {sym}.")
+    factor_df.index.name = "nse_date"
+    return Response(
+        content=factor_df.to_csv(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="factor_panel_{sym.replace(".", "_")}_{period}.csv"'},
     )
 
 

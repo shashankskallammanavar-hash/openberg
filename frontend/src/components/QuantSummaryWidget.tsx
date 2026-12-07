@@ -39,7 +39,7 @@ export default function QuantSummaryWidget({
   onOpenQuantLab,
 }: QuantSummaryWidgetProps) {
   const { fundamental, ratios, models } = bundle;
-  const { capm_apt, garch_x, ml_shap, leaderboard } = models;
+  const { capm_apt, garch_x, ml_shap, leaderboard, attribution_leaderboard } = models;
   const dowMean = capm_apt.day_of_week_test;
   const dowVol = garch_x.dow_volatility_lr_test;
   const headlineRatioKeys = ["current_ratio", "debt_to_equity", "roce_pct", "roe_pct", "forward_pe", "trailing_pe", "ev_ebitda", "price_to_book"];
@@ -138,12 +138,12 @@ export default function QuantSummaryWidget({
         </div>
       )}
 
-      {/* Out-of-Sample Walk-Forward Model Leaderboard */}
-      <div className="rounded border border-[#1C273A] bg-[#0E1522] p-2.5">
+      {/* MODE 2: Causal Expanding Walk-Forward Forecasts (t-1 -> t vs Naive) */}
+      <div className="rounded border border-emerald-500/30 bg-[#0E1522] p-2.5">
         <div className="mb-1.5 flex items-center justify-between">
-          <span className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+          <span className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
             <Award className="h-3.5 w-3.5" />
-            WALK-FORWARD OUT-OF-SAMPLE FIT (80/20 SPLIT)
+            CAUSAL FORECAST VS NAIVE (STRICT t-1 EXPANDING)
           </span>
           <button
             onClick={onOpenQuantLab}
@@ -152,38 +152,56 @@ export default function QuantSummaryWidget({
             FULL QUANT LAB <ArrowUpRight className="h-3 w-3" />
           </button>
         </div>
-        <table className="w-full text-left text-[11px] tabular-nums">
+        <table className="w-full text-left text-[10px] tabular-nums">
           <thead>
             <tr className="border-b border-[#1C273A] text-slate-500">
-              <th className="py-1">MODEL</th>
-              <th className="py-1 text-right">OOS R²</th>
-              <th className="py-1 text-right">RMSE (bps)</th>
-              <th className="py-1 text-right">HIT %</th>
+              <th className="py-1">MODEL (t-1)</th>
+              <th className="py-1 text-right">R² vs 0</th>
+              <th className="py-1 text-right">HIT / BASE</th>
+              <th className="py-1 text-right">CW p</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[#151E2E]">
-            {leaderboard.map((row) => (
-              <tr key={row.model} className="hover:bg-[#131C2D]">
-                <td className="py-1 font-medium text-slate-200">{row.model}</td>
-                <td
-                  className={`py-1 text-right font-semibold ${
-                    row.oos_r2 > 0 ? "text-emerald-400" : "text-rose-400"
-                  }`}
-                >
-                  {row.oos_r2.toFixed(4)}
-                </td>
-                <td className="py-1 text-right text-slate-300">{row.rmse_bps.toFixed(1)}</td>
-                <td className="py-1 text-right text-amber-300">{row.hit_rate_pct.toFixed(1)}%</td>
-              </tr>
-            ))}
+            {leaderboard.map((row) => {
+              const r2z = row.oos_r2_vs_zero ?? row.oos_r2;
+              return (
+                <tr key={row.model} className="hover:bg-[#131C2D]">
+                  <td className="py-1 font-medium text-slate-200">{row.model}</td>
+                  <td className={`py-1 text-right font-semibold ${r2z > 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                    {r2z >= 0 ? "+" : ""}
+                    {r2z.toFixed(4)}
+                  </td>
+                  <td className="py-1 text-right text-amber-300">
+                    {row.hit_rate_pct.toFixed(1)}/{(row.majority_base_rate_pct ?? 50).toFixed(1)}%
+                  </td>
+                  <td className="py-1 text-right text-slate-400">
+                    {row.cw_p_vs_zero !== undefined ? row.cw_p_vs_zero.toFixed(3) : "--"}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
-        {capm_apt.apt?.pruned_oos_note && (
-          <div className="mt-1.5 text-[10px] text-slate-400">
-            OOS feature pruner: {capm_apt.apt.pruned_oos_note}
-          </div>
-        )}
       </div>
+
+      {/* MODE 1: Contemporaneous Attribution Fit (Explain Today - Ex-Post) */}
+      {attribution_leaderboard && attribution_leaderboard.length > 0 && (
+        <div className="rounded border border-[#1C273A] bg-[#0B111B] p-2.5">
+          <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
+            <span className="font-semibold text-slate-300">
+              EXPLAIN TODAY: DAY-t ATTRIBUTION FIT (EX-POST, NOT FORECAST)
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 text-[10px] tabular-nums">
+            {attribution_leaderboard.slice(0, 4).map((row) => (
+              <div key={row.model} className="flex items-center justify-between rounded bg-[#0E1522] px-2 py-1">
+                <span className="truncate text-slate-400">{row.model}</span>
+                <span className="font-semibold text-sky-300">R² {row.oos_r2.toFixed(3)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Day of Week Empirical Verdict */}
       <div className="rounded border border-[#1C273A] bg-[#0E1522] p-2.5">
@@ -215,22 +233,22 @@ export default function QuantSummaryWidget({
         </div>
       </div>
 
-      {/* Latest Day SHAP Attribution Preview */}
-      {ml_shap.available && ml_shap.latest_waterfall && (
+      {/* Causal Next-Session XGBoost Drivers */}
+      {ml_shap.available && (ml_shap.causal_waterfall || ml_shap.latest_waterfall) && (
         <div className="rounded border border-[#1C273A] bg-[#0E1522] p-2.5">
           <div className="mb-1.5 flex items-center justify-between text-[11px]">
             <span className="font-semibold text-violet-300">
-              LATEST DAY XGBOOST SHAP DRIVERS ({ml_shap.latest_date})
+              NEXT-SESSION CAUSAL XGBOOST SHAP (t+1 FROM t)
             </span>
             <span className="text-slate-300 tabular-nums">
-              E[R] = {(ml_shap.latest_pred_bps ?? 0) >= 0 ? "+" : ""}
-              {ml_shap.latest_pred_bps?.toFixed(1)} bps
+              E[R_t+1] = {(ml_shap.causal_next_day_xgb_bps ?? 0) >= 0 ? "+" : ""}
+              {(ml_shap.causal_next_day_xgb_bps ?? 0).toFixed(1)} bps
             </span>
           </div>
           <div className="space-y-1">
-            {ml_shap.latest_waterfall.slice(0, 6).map((item) => {
+            {(ml_shap.causal_waterfall ?? ml_shap.latest_waterfall ?? []).slice(0, 5).map((item) => {
               const pos = item.shap_bps >= 0;
-              const widthPct = Math.min(100, Math.abs(item.shap_bps) * 2.2);
+              const widthPct = Math.min(100, Math.abs(item.shap_bps) * 4.0);
               return (
                 <div key={item.feature} className="grid grid-cols-12 items-center gap-2 text-[10px]">
                   <span className="col-span-5 truncate text-slate-300">{item.label}</span>
