@@ -1,0 +1,60 @@
+@import "tailwindcss";
+@import "react-grid-layout/css/styles.css";
+@import "react-resizable/css/styles.css";
+
+:root {
+  --bg-canvas: #06090f;
+  --bg-panel: #0b111b;
+  --bg-surface: #111927;
+  --border-hairline: #1c273a;
+  --text-primary: #e2e8f0;
+  --text-muted: #7c8ca3;
+  --accent-amber: #f59e0b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  overflow-x: hidden;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom OpenTerminal Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #070b12;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #233044;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #364a69;
+}
+
+/* React-Grid-Layout terminal overrides */
+.react-grid-item.react-grid-placeholder {
+  background: rgba(245, 158, 11, 0.14) !important;
+  border: 1px dashed #f59e0b !important;
+  border-radius: 6px;
+}
+
+.react-resizable-handle::after {
+  border-right: 2px solid #475569 !important;
+  border-bottom: 2px solid #475569 !important;
+}

@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+pydantic
+yfinance
+pandas
+numpy
+scipy
+statsmodels
+scikit-learn
+xgboost
+shap
+vaderSentiment
+feedparser
+httpx
+python-multipart
