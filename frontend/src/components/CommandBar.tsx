@@ -123,7 +123,7 @@ export default function CommandBar({
           <div className="flex flex-wrap items-center gap-4">
             <span className="flex items-center gap-1.5 font-semibold tracking-wider text-amber-400">
               <Activity className="h-3.5 w-3.5" />
-              OPENQUANT // NSE INDIA
+              OPENBERG // NSE INDIA
             </span>
             {macroTape.map((m) => (
               <div key={m.ticker} className="flex items-center gap-1.5 tabular-nums">

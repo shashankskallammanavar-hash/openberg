@@ -278,7 +278,7 @@ def _fetch_gdelt_news(ticker: str, company_name: str) -> list[dict[str, Any]]:
     )
     try:
         with httpx.Client(timeout=7.0, follow_redirects=True) as client:
-            resp = client.get(url, headers={"User-Agent": "OpenQuantTerminal/1.0"})
+            resp = client.get(url, headers={"User-Agent": "OpenBergTerminal/1.0"})
             if resp.status_code != 200:
                 return items
             data = resp.json()

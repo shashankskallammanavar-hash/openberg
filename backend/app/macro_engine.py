@@ -78,7 +78,7 @@ def _fetch_fred_csv(series_id: str) -> dict[str, float]:
     out: dict[str, float] = {}
     try:
         with httpx.Client(timeout=8.0, follow_redirects=True) as client:
-            resp = client.get(url, headers={"User-Agent": "OpenQuantTerminal/1.0"})
+            resp = client.get(url, headers={"User-Agent": "OpenBergTerminal/1.0"})
             if resp.status_code != 200 or "<html" in resp.text[:200].lower():
                 return out
             reader = csv.reader(io.StringIO(resp.text))

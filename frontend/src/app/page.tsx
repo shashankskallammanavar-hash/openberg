@@ -23,7 +23,7 @@ const DEFAULT_LAYOUT: Layout = [
   { i: "news", x: 7, y: 9, w: 5, h: 9, minW: 3, minH: 6 },
 ];
 
-const LAYOUT_STORAGE_KEY = "openquant_terminal_layout_v1";
+const LAYOUT_STORAGE_KEY = "openberg_terminal_layout_v1";
 
 export default function HomePage() {
   const [ticker, setTicker] = useState("MARUTI.NS");

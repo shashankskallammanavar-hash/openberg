@@ -1,4 +1,4 @@
-# OpenQuant Terminal (NSE India)
+# OpenBerg Terminal (NSE India)
 
 Bloomberg-inspired local financial research terminal modeled on `ErTasselli/OpenTerminal`, built with **Next.js 16 + Lightweight Charts + React Grid Layout + Tailwind CSS** on the frontend and **Python FastAPI + SQLite (WAL) + Statsmodels + Scikit-Learn + XGBoost + TreeSHAP** on the backend.
 

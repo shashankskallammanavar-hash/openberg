@@ -1,8 +1,8 @@
 ---
-description: Financial modeling standards, econometric guardrails, and React/Next.js conventions for OpenQuant Terminal.
+description: Financial modeling standards, econometric guardrails, and React/Next.js conventions for OpenBerg Terminal.
 ---
 
-# OpenQuant Terminal Project Rules
+# OpenBerg Terminal Project Rules
 
 ## Financial Modeling & UX Expectations
 - **Multi-Model Ensembles**: Treat CAPM and APT as baselines, not limits. Pair them with complementary models suited to mixed-frequency corporate data: Production-Network VAR (lead-lag supply chain), Fama-MacBeth two-pass cross-sectional pricing, Event-Study CAR + GJR-GARCH-X, and XGBoost + TreeSHAP.

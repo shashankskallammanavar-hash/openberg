@@ -1,4 +1,4 @@
-"""OpenQuant Terminal FastAPI Backend.
+"""OpenBerg Terminal FastAPI Backend.
 Serves live Indian equity (NSE/BSE) prices, macro factors, supply-chain networks,
 multi-source news sentiment, firm fundamentals (employees, median age, taxes),
 and the Full Quant Suite (CAPM, Extended APT, Production-Network VAR,
@@ -28,7 +28,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="OpenQuant Terminal API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="OpenBerg Terminal API", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

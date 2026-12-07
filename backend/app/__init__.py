@@ -1,1 +1,1 @@
-# OpenQuant Terminal Backend Package
+# OpenBerg Terminal Backend Package

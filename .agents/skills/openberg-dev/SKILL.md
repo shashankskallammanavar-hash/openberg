@@ -1,12 +1,12 @@
 ---
-name: openquant-dev
+name: openberg-dev
 description: >-
-  Run, verify, and test the OpenQuant Terminal backend (FastAPI + Python quant
+  Run, verify, and test the OpenBerg Terminal backend (FastAPI + Python quant
   models) and frontend (Next.js). Use when modifying econometric models, NSE
-  presets, supply-chain logic, or UI panels in open-quant-terminal.
+  presets, supply-chain logic, or UI panels in OpenBerg.
 ---
 
-# OpenQuant Terminal Development & Verification
+# OpenBerg Terminal Development & Verification
 
 ## 1. Verify Live NSE Tickers Before Modifying Presets
 Corporate actions and demergers change Yahoo Finance symbols (for example, `TATAMOTORS.NS` migrated to `TMPV.NS` / `TMCV.NS`, and `ZOMATO.NS` to `ETERNAL.NS`). Verify any new preset ticker returns full history:

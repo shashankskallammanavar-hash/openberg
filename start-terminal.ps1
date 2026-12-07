@@ -1,4 +1,4 @@
-Write-Host "Starting OpenQuant Terminal (FastAPI :8000 + Next.js :3000)..." -ForegroundColor Amber
+Write-Host "Starting OpenBerg Terminal (FastAPI :8000 + Next.js :3000)..." -ForegroundColor Amber
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $backendDir = Join-Path $root "backend"

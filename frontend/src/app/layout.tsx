@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "OpenQuant Terminal — NSE Supply-Chain & Multi-Factor Asset Pricing",
+  title: "OpenBerg Terminal — NSE Supply-Chain & Multi-Factor Asset Pricing",
   description:
     "Bloomberg-inspired Indian equities terminal with CAPM, Extended APT, Production-Network VAR, Fama-MacBeth, Event-Study CAR, GARCH-X, and XGBoost SHAP.",
 };
