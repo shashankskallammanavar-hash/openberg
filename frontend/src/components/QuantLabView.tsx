@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Activity, Award, BarChart3, Calendar, Compass, GitBranch, Landmark, Layers, LineChart, Sparkles } from "lucide-react";
+import { Activity, Award, BarChart3, Calendar, Compass, GitBranch, Landmark, Layers, LineChart, Search, Sparkles } from "lucide-react";
 import type { BacktestResult, FamaMacBethResult, MacroAptResult, TerminalBundle } from "@/lib/types";
 import { fetchFamaMacBeth } from "@/lib/api";
 import { AdvisorFullPanel } from "@/components/AdvisorBanner";
@@ -11,10 +11,11 @@ interface QuantLabViewProps {
   onJumpTicker: (t: string) => void;
 }
 
-type SubTab = "verdict" | "apt" | "ratios" | "macro" | "var" | "fama" | "event" | "shap" | "backtest";
+type SubTab = "verdict" | "apt" | "discovery" | "ratios" | "macro" | "var" | "fama" | "event" | "shap" | "backtest";
 
 export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps) {
   const [tab, setTab] = useState<SubTab>("apt");
+  const [discoveryOnlyNew, setDiscoveryOnlyNew] = useState<boolean>(false);
   const [fm, setFm] = useState<FamaMacBethResult | null>(null);
   const [fmLiveOnly, setFmLiveOnly] = useState<boolean>(true);
   const [fmError, setFmError] = useState<string | null>(null);
@@ -44,7 +45,7 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
     };
   }, [tab, fm, fmError, fmLiveOnly, bundle.period, bundle.rf_annual, bundle.ticker]);
 
-  const { capm_apt, macro_apt, var: varRes, event_study, garch_x, ml_shap, leaderboard, backtest, fii_dii, hlz_audit } = bundle.models;
+  const { capm_apt, macro_apt, var: varRes, event_study, garch_x, ml_shap, factor_discovery, leaderboard, backtest, fii_dii, hlz_audit } = bundle.models;
   const ratios = bundle.ratios;
   const sizeMatched = bundle.supply_chain.size_matched_check;
   const mpcSurprise = macro_apt?.mpc_surprise;
@@ -62,7 +63,7 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
             N = {capm_apt.n_obs ?? "--"} NSE days · Eval from {capm_apt.causal_forecast?.eval_start_date ?? capm_apt.split_date ?? "--"}
           </span>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 tabular-nums">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-2 tabular-nums">
           {leaderboard.map((m) => {
             const r2z = m.oos_r2_vs_zero ?? m.oos_r2;
             return (
@@ -102,6 +103,7 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
         {[
           { id: "verdict", label: "Investment Verdict & Thesis", icon: Compass },
           { id: "apt", label: "CAPM vs Extended APT & Weekday", icon: BarChart3 },
+          { id: "discovery", label: "Factor Embeddings & Discovery (PCA/PLS)", icon: Search },
           { id: "ratios", label: "Financial Ratios & Health", icon: Layers },
           { id: "macro", label: "Monthly Macro-APT (Repo & CPI)", icon: Landmark },
           { id: "var", label: "Production-Network VAR (Lead-Lag)", icon: GitBranch },
@@ -420,6 +422,260 @@ export default function QuantLabView({ bundle, onJumpTicker }: QuantLabViewProps
                 ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* TAB: FACTOR EMBEDDINGS & VARIABLE DISCOVERY (EXPANDING PCA / PLS) */}
+      {tab === "discovery" && (
+        <div className="space-y-4">
+          {!factor_discovery || !factor_discovery.available ? (
+            <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-6 text-center text-slate-400">
+              {factor_discovery?.reason ?? "Expanding PCA/PLS Factor Discovery unavailable."}
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {/* Summary KPIs */}
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3 tabular-nums">
+                <div className="rounded-lg border border-amber-500/40 bg-[#0B111B] p-3">
+                  <div className="text-[10px] text-amber-400">CAUSAL CANDIDATE POOL (t-1)</div>
+                  <div className="mt-1 text-xl font-bold text-white">
+                    {factor_discovery.n_candidates}{" "}
+                    <span className="text-xs font-normal text-emerald-300">
+                      ({factor_discovery.n_new_candidates} new macro/peers)
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[10px] text-slate-400">
+                    Eval: {factor_discovery.eval_start_date} · {factor_discovery.n_eval} NSE OOS days
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-3">
+                  <div className="text-[10px] text-slate-400">PCA DIFFUSION RIDGE (K={factor_discovery.k_pca})</div>
+                  <div className="mt-1 flex items-baseline gap-2">
+                    <span className={`text-lg font-bold ${(factor_discovery.next_day_pca_bps ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                      {(factor_discovery.next_day_pca_bps ?? 0) >= 0 ? "+" : ""}
+                      {(factor_discovery.next_day_pca_bps ?? 0).toFixed(1)} bps
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      R²₀ {(factor_discovery.pca_oos?.oos_r2_vs_zero ?? 0).toFixed(4)}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[10px] text-slate-400">
+                    Hit {factor_discovery.pca_oos?.hit_rate_pct?.toFixed(1)}% · CW p={factor_discovery.pca_oos?.cw_p_vs_zero?.toFixed(3)}
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-emerald-500/35 bg-[#0B111B] p-3">
+                  <div className="text-[10px] text-emerald-300">SUPERVISED PLS EMBEDDING (K={factor_discovery.k_pls})</div>
+                  <div className="mt-1 flex items-baseline gap-2">
+                    <span className={`text-lg font-bold ${(factor_discovery.next_day_pls_bps ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                      {(factor_discovery.next_day_pls_bps ?? 0) >= 0 ? "+" : ""}
+                      {(factor_discovery.next_day_pls_bps ?? 0).toFixed(1)} bps
+                    </span>
+                    <span className="text-[10px] text-amber-300">
+                      CW p={factor_discovery.pls_oos?.cw_p_vs_zero?.toFixed(3)}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[10px] text-slate-400">
+                    Hit {factor_discovery.pls_oos?.hit_rate_pct?.toFixed(1)}% vs {factor_discovery.pls_oos?.majority_base_rate_pct?.toFixed(1)}% base (t={factor_discovery.pls_oos?.cw_stat_vs_zero?.toFixed(2)})
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-3">
+                  <div className="text-[10px] text-slate-400">ORTHOGONALITY &amp; VARIANCE</div>
+                  <div className="mt-1 text-lg font-bold text-sky-300">
+                    {factor_discovery.pca_cum_var_pct?.toFixed(1)}% <span className="text-xs font-normal text-slate-400">var explained</span>
+                  </div>
+                  <div className="mt-1 text-[10px] text-slate-400">
+                    Max PC off-diag corr: {(factor_discovery.max_pc_offdiag_corr ?? 0).toFixed(4)}
+                  </div>
+                </div>
+              </div>
+
+              {/* Orthogonal Latent Macro/Peer Embeddings (PCA Components) */}
+              <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-amber-300">
+                    ORTHOGONAL LATENT FACTOR EMBEDDINGS (EXPANDING PCA LOADINGS · TOP DRIVERS PER REGIME)
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    {factor_discovery.method_note}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 tabular-nums">
+                  {(factor_discovery.latent_factors ?? []).map((pc) => (
+                    <div key={pc.id} className="rounded border border-[#192335] bg-[#0E1522] p-2.5 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-bold text-amber-300 text-[11px]">{pc.name}</div>
+                          <div className="text-[10px] text-slate-400">
+                            Var {pc.variance_explained_pct.toFixed(1)}% · Latest State{" "}
+                            <span className={pc.latest_z_score >= 0 ? "text-emerald-300 font-semibold" : "text-rose-300 font-semibold"}>
+                              {pc.latest_z_score >= 0 ? "+" : ""}
+                              {pc.latest_z_score.toFixed(2)}σ
+                            </span>
+                          </div>
+                        </div>
+                        <span className="shrink-0 rounded bg-[#141E30] px-1.5 py-0.5 text-[10px] text-sky-300">
+                          β {pc.ridge_beta_bps >= 0 ? "+" : ""}{pc.ridge_beta_bps.toFixed(1)} bps
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        {pc.top_variables.map((v) => {
+                          const pos = v.loading >= 0;
+                          const wPct = Math.min(100, v.abs_loading * 220);
+                          return (
+                            <div key={v.feature} className="space-y-0.5">
+                              <div className="flex items-center justify-between text-[10px]">
+                                <span className="truncate text-slate-300 max-w-[190px]" title={v.label}>
+                                  {v.short_label}
+                                  {!v.in_current_apt && (
+                                    <span className="ml-1 rounded bg-emerald-500/20 px-1 text-[8px] text-emerald-300">NEW</span>
+                                  )}
+                                </span>
+                                <span className={pos ? "text-emerald-400" : "text-rose-400"}>
+                                  {pos ? "+" : ""}
+                                  {v.loading.toFixed(3)}
+                                </span>
+                              </div>
+                              <div className="h-1.5 rounded bg-[#070B12] overflow-hidden">
+                                <div
+                                  className={`h-full ${pos ? "bg-emerald-500" : "bg-rose-500"}`}
+                                  style={{ width: `${Math.max(4, wPct)}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Top New Candidate Macro & Peer Discoveries */}
+              {(factor_discovery.top_new_discoveries?.length ?? 0) > 0 && (
+                <div className="rounded-lg border border-emerald-500/35 bg-[#0B111B] p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-emerald-300">
+                      NEWLY LOCATED MACRO &amp; NSE PEER CANDIDATES (OUTSIDE CURRENT MODE 2 APT)
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      Discovered pre-OOS via Supervised PLS + verified with strict holdout OOS t-stat
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 tabular-nums">
+                    {factor_discovery.top_new_discoveries!.map((c) => {
+                      const peerTicker = c.feature.startsWith("peer_")
+                        ? c.feature.replace(/^peer_/, "").replace(/_lag1$/, "").replace(/_NS$/, ".NS")
+                        : null;
+                      return (
+                        <div key={c.feature} className="rounded border border-[#192335] bg-[#0E1522] p-2 space-y-1">
+                          <div className="flex items-start justify-between gap-1">
+                            {peerTicker ? (
+                              <button
+                                onClick={() => onJumpTicker(peerTicker)}
+                                className="text-left font-semibold text-sky-300 hover:underline text-[11px] truncate"
+                                title={`Switch terminal to ${peerTicker}`}
+                              >
+                                {c.label}
+                              </button>
+                            ) : (
+                              <span className="font-semibold text-amber-300 text-[11px] truncate" title={c.label}>
+                                {c.label}
+                              </span>
+                            )}
+                            <span className="shrink-0 rounded bg-emerald-500/15 px-1 py-0.2 text-[9px] text-emerald-300">
+                              PLS {c.pls_norm_importance.toFixed(0)}%
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-slate-400">{c.category} · {c.dominant_pc}</div>
+                          <div className="flex justify-between text-[10px]">
+                            <span className="text-slate-400">Train t={c.train_t_stat.toFixed(2)}</span>
+                            <span className={Math.abs(c.oos_t_stat) >= 1.96 ? "text-emerald-400 font-bold" : "text-slate-300"}>
+                              OOS t={c.oos_t_stat >= 0 ? "+" : ""}{c.oos_t_stat.toFixed(2)}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Full Candidate Variable Importance Table */}
+              <div className="rounded-lg border border-[#1C273A] bg-[#0B111B] p-3 overflow-x-auto space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-amber-300">
+                    CANDIDATE VARIABLE EMBEDDING LOCATOR (RANKED BY PRE-OOS PLS IMPORTANCE)
+                  </span>
+                  <label className="flex items-center gap-1.5 text-[11px] cursor-pointer text-emerald-300">
+                    <input
+                      type="checkbox"
+                      checked={discoveryOnlyNew}
+                      onChange={(e) => setDiscoveryOnlyNew(e.target.checked)}
+                      className="accent-emerald-400"
+                    />
+                    <span>Show New Macro / Peer Candidates Only</span>
+                  </label>
+                </div>
+                <table className="w-full text-left text-[11px] tabular-nums">
+                  <thead>
+                    <tr className="border-b border-[#1C273A] text-slate-400">
+                      <th className="py-1.5">CANDIDATE VARIABLE (t-1)</th>
+                      <th className="py-1.5">CATEGORY</th>
+                      <th className="py-1.5 text-center">APT STATUS</th>
+                      <th className="py-1.5 text-center">DOMINANT PC</th>
+                      <th className="py-1.5 text-right">PLS WEIGHT %</th>
+                      <th className="py-1.5 text-right">PRE-OOS t</th>
+                      <th className="py-1.5 text-right">HOLDOUT OOS t</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#141D2D]">
+                    {(factor_discovery.candidate_rankings ?? [])
+                      .filter((c) => !discoveryOnlyNew || !c.in_current_apt)
+                      .map((c) => (
+                        <tr key={c.feature} className="hover:bg-[#101827]">
+                          <td className="py-1.5 font-medium text-slate-200">{c.label}</td>
+                          <td className="py-1.5 text-slate-400">{c.category}</td>
+                          <td className="py-1.5 text-center">
+                            {c.in_current_apt ? (
+                              <span className="rounded border border-slate-600/50 bg-slate-500/10 px-1.5 py-0.5 text-[9px] text-slate-300">
+                                In Mode 2 APT
+                              </span>
+                            ) : (
+                              <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300">
+                                NEW CANDIDATE
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-1.5 text-center text-sky-300">
+                            {c.dominant_pc} ({c.dominant_pc_loading >= 0 ? "+" : ""}{c.dominant_pc_loading.toFixed(2)})
+                          </td>
+                          <td className="py-1.5 text-right font-semibold text-amber-300">
+                            {c.pls_norm_importance.toFixed(1)}%
+                          </td>
+                          <td className="py-1.5 text-right text-slate-300">
+                            {c.train_t_stat >= 0 ? "+" : ""}{c.train_t_stat.toFixed(2)}
+                          </td>
+                          <td
+                            className={`py-1.5 text-right font-semibold ${
+                              Math.abs(c.oos_t_stat) >= 1.96
+                                ? "text-emerald-400"
+                                : c.sign_consistent_oos
+                                ? "text-sky-300"
+                                : "text-slate-400"
+                            }`}
+                          >
+                            {c.oos_t_stat >= 0 ? "+" : ""}{c.oos_t_stat.toFixed(2)}
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

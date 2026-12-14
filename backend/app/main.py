@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 import pandas as pd
 
 from . import db, macro_engine, market_data, news_engine, presets
-from .models import advisor, backtest, capm_apt, event_garch, fama_macbeth, macro_apt, ml_shap, ratios, simulator, supply_chain_var
+from .models import advisor, backtest, capm_apt, event_garch, factor_discovery, fama_macbeth, macro_apt, ml_shap, ratios, simulator, supply_chain_var
 
 
 @asynccontextmanager
@@ -278,8 +278,9 @@ def _assemble_terminal_bundle(
     macro_ctx = macro_engine.get_macro_context(force_refresh=(force_refresh and not snapshot_only), snapshot_only=snapshot_only)
     macro_df = macro_engine.get_macro_dataframe(force_refresh=False)
     rf_series = macro_engine.get_daily_rf_series(target_df.index, fallback_rf=rf_annual)
+    macro_rows = db.list_macro_monthly()
     epu_series = pd.Series(
-        {r["month"]: float(r["epu"]) for r in db.list_macro_monthly() if r.get("epu") is not None},
+        {r["month"]: float(r["epu"]) for r in macro_rows if r.get("epu") is not None},
         dtype=float,
     )
     all_funds = db.list_fundamentals()
@@ -359,6 +360,18 @@ def _assemble_terminal_bundle(
         ois_rows=db.list_ois(),
     )
     fii_dii_res = _analyze_fii_dii(factor_df, db.list_fii_dii())
+    fd_res = factor_discovery.run_factor_discovery(
+        target_ticker=sym,
+        factor_df=factor_df,
+        macro_rows=macro_rows,
+        uni_frames=uni_frames,
+        fundamentals=all_funds,
+        frames=frames,
+        inputs=sc["inputs"],
+        outputs=sc["outputs"],
+        exclude_peers=peer_tickers,
+        include_macro=include_macro,
+    )
     bt_res = backtest.run_oos_backtest(
         factor_df,
         ex_post_attr_oos_pred=apt_res.get("ex_post_attr_oos_pred"),
@@ -409,6 +422,13 @@ def _assemble_terminal_bundle(
             [
                 {"model": "Causal XGBoost (t-1)", **(ml_res.get("xgboost_oos") or {})},
                 {"model": "Causal ML Ridge (t-1)", **(ml_res.get("ridge_oos") or {})},
+            ]
+        )
+    if fd_res.get("available"):
+        causal_leaderboard.extend(
+            [
+                {"model": "PCA Diffusion Ridge (t-1)", **(fd_res.get("pca_oos") or {})},
+                {"model": "Supervised PLS Embedding (t-1)", **(fd_res.get("pls_oos") or {})},
             ]
         )
     if var_res.get("available"):
@@ -478,12 +498,15 @@ def _assemble_terminal_bundle(
     # Log Mode 2 evaluated specifications into persistent HLZ (2016) trial registry
     max_abs_t = float(cf.get("max_abs_t") or 0.0)
     n_cf_feats = len(cf.get("feature_names") or [])
+    fd_max_t = float(fd_res.get("max_abs_t") or max_abs_t)
     trial_specs: list[tuple[str, dict[str, Any] | None, float, int]] = [
         ("Causal Expanding Ridge (t-1)", cf.get("ridge_oos"), max_abs_t, n_cf_feats),
         ("Sign-Restricted (C&T 2008)", cf.get("ct_oos"), max_abs_t, n_cf_feats),
         ("Causal APT OLS (t-1)", cf.get("ols_oos"), max_abs_t, n_cf_feats),
         ("Causal XGBoost (t-1)", ml_res.get("xgboost_oos"), max_abs_t, len(ml_res.get("causal_feature_names") or [])),
         ("Causal ML Ridge (t-1)", ml_res.get("ridge_oos"), max_abs_t, len(ml_res.get("causal_feature_names") or [])),
+        ("PCA Diffusion Ridge (t-1)", fd_res.get("pca_oos"), fd_max_t, int(fd_res.get("k_pca") or 0)),
+        ("Supervised PLS Embedding (t-1)", fd_res.get("pls_oos"), fd_max_t, int(fd_res.get("k_pls") or 0)),
         (f"Production-Network VAR({var_res.get('lag_order')})", var_res.get("oos"), max_abs_t, 4 * int(var_res.get("lag_order") or 1)),
     ]
     for m_name, m_oos, t_stat_val, n_f in trial_specs:
@@ -549,6 +572,7 @@ def _assemble_terminal_bundle(
             "event_study": ev_res,
             "garch_x": garch_res,
             "ml_shap": ml_res,
+            "factor_discovery": fd_res,
             "backtest": bt_res,
             "fii_dii": fii_dii_res,
             "hlz_audit": hlz_audit,

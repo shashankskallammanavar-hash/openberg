@@ -24,7 +24,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import macro_engine, market_data
-from app.models import capm_apt
+from app.models import capm_apt, factor_discovery
 
 
 def _make_synthetic_frames(n_nse: int = 240, seed: int = 42) -> dict[str, pd.DataFrame]:
@@ -130,6 +130,64 @@ class TestLeakageHarness(unittest.TestCase):
     def test_macro_uses_mospi_not_us_indpro(self) -> None:
         self.assertNotIn("INDPRO", macro_engine.FRED_SERIES.values())
         self.assertEqual(macro_engine.FRED_SERIES.get("epu"), "INDEPUINDXM")
+
+    def test_factor_discovery_detects_planted_causal_peer_and_orthogonality(self) -> None:
+        frames = _make_synthetic_frames(n_nse=240, seed=19)
+        dates = frames["TEST.NS"].index
+        rng = np.random.default_rng(19)
+        lead_r = rng.normal(0.0002, 0.015, size=len(dates))
+        # TEST.NS on day t is strongly driven by LEADPEER.NS on day t-1 (true causal lead)
+        tgt_r = 0.85 * pd.Series(lead_r).shift(1).fillna(0.0).values + rng.normal(0.0, 0.004, size=len(dates))
+
+        def _mk_df(r, p0=100.0):
+            c = p0 * np.cumprod(1.0 + r)
+            return pd.DataFrame({"open": c, "high": c * 1.01, "low": c * 0.99, "close": c, "volume": 1_000_000}, index=dates)
+
+        frames["LEADPEER.NS"] = _mk_df(lead_r, 250.0)
+        frames["TEST.NS"] = _mk_df(tgt_r, 1000.0)
+        rets = market_data.build_return_matrix(frames, nse_calendar_only=True, lag_foreign=True)
+        df = capm_apt.prepare_factor_dataset("TEST.NS", frames["TEST.NS"], rets, [], [], [])
+
+        fd = factor_discovery.run_factor_discovery(
+            target_ticker="TEST.NS",
+            factor_df=df,
+            uni_frames={"^NSEI": frames["^NSEI"], "LEADPEER.NS": frames["LEADPEER.NS"], "PEERIN.NS": frames["PEERIN.NS"]},
+            fundamentals=[{"ticker": "LEADPEER.NS", "company_name": "Lead Peer Ind", "sector": "Auto Components"}],
+            frames=frames,
+        )
+        self.assertTrue(fd["available"])
+        # PCA latent scores must remain strictly orthogonal
+        self.assertLess(fd["max_pc_offdiag_corr"], 0.01)
+        # Expanding PLS must detect true t-1 causal relationship out-of-sample
+        self.assertGreater(fd["pls_oos"]["oos_r2_vs_zero"], 0.45)
+        new_feats = [r["feature"] for r in fd["top_new_discoveries"]]
+        self.assertIn("peer_LEADPEER_NS_lag1", new_feats)
+
+    def test_factor_discovery_rejects_same_day_non_causal_peer(self) -> None:
+        frames = _make_synthetic_frames(n_nse=240, seed=29)
+        dates = frames["TEST.NS"].index
+        rng = np.random.default_rng(29)
+        same_r = rng.normal(0.0, 0.015, size=len(dates))
+        # Contemporaneous same-day co-movement only (no t-1 causal signal)
+        tgt_r = 0.90 * same_r + rng.normal(0.0, 0.004, size=len(dates))
+
+        def _mk_df(r, p0=100.0):
+            c = p0 * np.cumprod(1.0 + r)
+            return pd.DataFrame({"open": c, "high": c * 1.01, "low": c * 0.99, "close": c, "volume": 1_000_000}, index=dates)
+
+        frames["SAMEPEER.NS"] = _mk_df(same_r, 300.0)
+        frames["TEST.NS"] = _mk_df(tgt_r, 1000.0)
+        rets = market_data.build_return_matrix(frames, nse_calendar_only=True, lag_foreign=True)
+        df = capm_apt.prepare_factor_dataset("TEST.NS", frames["TEST.NS"], rets, [], [], [])
+
+        fd = factor_discovery.run_factor_discovery(
+            target_ticker="TEST.NS",
+            factor_df=df,
+            uni_frames={"^NSEI": frames["^NSEI"], "SAMEPEER.NS": frames["SAMEPEER.NS"]},
+            frames=frames,
+        )
+        self.assertTrue(fd["available"])
+        self.assertLess(fd["pls_oos"]["oos_r2_vs_zero"], 0.15)
 
 
 if __name__ == "__main__":

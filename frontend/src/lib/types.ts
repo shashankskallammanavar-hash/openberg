@@ -562,6 +562,67 @@ export interface MacroAptResult {
   }[];
 }
 
+export interface FactorDiscoveryLoadingVar {
+  feature: string;
+  label: string;
+  short_label: string;
+  category: string;
+  loading: number;
+  abs_loading: number;
+  in_current_apt: boolean;
+}
+
+export interface LatentFactorItem {
+  id: string;
+  name: string;
+  variance_explained_pct: number;
+  latest_z_score: number;
+  ridge_beta_bps: number;
+  target_corr: number;
+  target_t_stat: number;
+  top_variables: FactorDiscoveryLoadingVar[];
+}
+
+export interface FactorDiscoveryCandidate {
+  feature: string;
+  label: string;
+  category: string;
+  in_current_apt: boolean;
+  train_corr: number;
+  train_t_stat: number;
+  oos_corr: number;
+  oos_t_stat: number;
+  pls_weight: number;
+  pls_norm_importance: number;
+  dominant_pc: string;
+  dominant_pc_loading: number;
+  sign_consistent_oos: boolean;
+}
+
+export interface FactorDiscoveryResult {
+  available: boolean;
+  reason?: string;
+  ticker?: string;
+  n_obs?: number;
+  n_candidates?: number;
+  n_new_candidates?: number;
+  eval_start_date?: string;
+  n_eval?: number;
+  k_pca?: number;
+  k_pls?: number;
+  pca_cum_var_pct?: number;
+  max_pc_offdiag_corr?: number;
+  max_abs_t?: number;
+  next_day_pca_bps?: number;
+  next_day_pls_bps?: number;
+  pca_oos?: OosMetrics;
+  pls_oos?: OosMetrics;
+  latent_factors?: LatentFactorItem[];
+  candidate_rankings?: FactorDiscoveryCandidate[];
+  top_new_discoveries?: FactorDiscoveryCandidate[];
+  method_note?: string;
+}
+
 export interface TerminalBundle {
   ticker: string;
   alias_notice?: string | null;
@@ -608,6 +669,7 @@ export interface TerminalBundle {
     event_study: EventStudyResult;
     garch_x: GarchXResult;
     ml_shap: MlShapResult;
+    factor_discovery?: FactorDiscoveryResult;
     backtest?: BacktestResult;
     fii_dii?: FiiDiiResult;
     hlz_audit?: HlzAuditResult;
